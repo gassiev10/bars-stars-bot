@@ -132,12 +132,6 @@ REVIEW_PREMIUM_ITEMS = [
     "Telegram Premium — 12 мес.",
 ]
 
-MONTHS_RU = {
-    1: "янв.", 2: "фев.", 3: "мар.", 4: "апр.",
-    5: "мая", 6: "июн.", 7: "июл.", 8: "авг.",
-    9: "сен.", 10: "окт.", 11: "нояб.", 12: "дек.",
-}
-
 TARGET_STARTER_REVIEWS = 136
 REVIEWS_PER_PAGE = 5
 
@@ -151,15 +145,9 @@ pending_custom_stars = set()
 pending_review = set()
 
 
-def format_ru_date(dt: datetime) -> str:
-    return f"{dt.day} {MONTHS_RU[dt.month]} {dt.year} • {dt.strftime('%H:%M')}"
-
-
 def build_starter_reviews(count: int = TARGET_STARTER_REVIEWS):
     rng = random.Random(202612)
-    base_dt = datetime(2026, 12, 9, 23, 40)
     rows = []
-    cur_dt = base_dt
     for _ in range(count):
         if rng.random() < 0.25:
             item = rng.choice(REVIEW_PREMIUM_ITEMS)
@@ -167,8 +155,7 @@ def build_starter_reviews(count: int = TARGET_STARTER_REVIEWS):
         else:
             item = rng.choice(REVIEW_STARS_ITEMS)
             text = rng.choice(STARS_REVIEW_TEXTS)
-        rows.append((item, text, format_ru_date(cur_dt)))
-        cur_dt -= timedelta(hours=rng.randint(5, 28), minutes=rng.randint(1, 59))
+        rows.append((item, text, ""))
     rows.reverse()
     return rows
 
@@ -343,7 +330,7 @@ def build_reviews_page(page: int = 1):
     offset = (page - 1) * REVIEWS_PER_PAGE
 
     rows = db_execute(
-        "SELECT review_id, amount, text, created_at FROM reviews ORDER BY review_id DESC LIMIT ? OFFSET ?",
+        "SELECT amount, text FROM reviews ORDER BY review_id DESC LIMIT ? OFFSET ?",
         (REVIEWS_PER_PAGE, offset),
         fetchall=True,
     )
@@ -353,15 +340,11 @@ def build_reviews_page(page: int = 1):
         f"Всего: <b>{total}</b> | ✅ Позитивных: <b>{total}</b> | ❌ Негативных: <b>0</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
-    for rev_id, amount, text, created_at in rows:
-        num = 11000 + rev_id
+    for amount, text in rows:
         icon = "💎" if "Premium" in amount else "⭐"
-        date_str = created_at or format_ru_date(datetime.now())
         lines.append(
-            f"<b>Отзыв #{num}</b>  •  ✅ Позитивный\n"
-            f"{icon} <b>{amount}</b>\n"
+            f"{icon} <b>{amount}</b> • ✅ Позитивный\n"
             f"{text}\n"
-            f"📅 <i>{date_str}</i>\n"
         )
 
     kb = types.InlineKeyboardMarkup()
@@ -579,7 +562,7 @@ def handle_new_review(message):
 
     db_execute(
         "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
-        (amount_label, html.escape(review_text), format_ru_date(datetime.now())),
+        (amount_label, html.escape(review_text), ""),
     )
 
     kb = types.InlineKeyboardMarkup()
