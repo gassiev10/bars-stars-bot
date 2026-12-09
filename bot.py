@@ -1,633 +1,554 @@
-import asyncio
-import logging
 import os
-import re
-import uuid
+import random
+import sqlite3
+import logging
+import telebot
+from telebot import types
 
-import aiohttp
-import aiosqlite
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+logging.basicConfig(level=logging.INFO)
 
-# ====== НАСТРОЙКИ МАГАЗИНА (РФ / РУБЛИ) ======
-ADMIN_ID = int(os.getenv("ADMIN_ID") or "1464355976")
-PRICE_PER_STAR = float(os.getenv("PRICE_PER_STAR_RUB") or "1.75")  # Цена 1 звезды в рублях
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+PAYMENT_DETAILS = os.getenv(
+    "PAYMENT_DETAILS",
+    "Реквизиты не заданы. Добавьте PAYMENT_DETAILS в Railway."
+).strip()
+ENV_ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
+CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "").strip()  # опционально, например @bars_stars_reviews
+GIVEAWAY_END_DATE = os.getenv("GIVEAWAY_END_DATE", "20 декабря в 20:00 МСК").strip()
 
-# Реквизиты для перевода по СБП / на карту (задаются в Railway -> Variables -> PAYMENT_DETAILS)
-PAYMENT_DETAILS = os.getenv("PAYMENT_DETAILS", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
 
-# Необязательно: ключи ЮKassa для полностью автоматической оплаты (СБП и карты РФ)
-YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "").strip()
-YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
-BOT_USERNAME = os.getenv("BOT_USERNAME", "Bars_stars_shop_bot").strip().lstrip("@")
-# ==============================================
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-DB_PATH = "shop_rub.db"
-MIN_STARS = 50
-MAX_STARS = 1_000_000
-PACKAGES = [50, 100, 250, 500, 1000, 2500]
-USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{5,32}$")
+# === ВЫГОДНЫЙ ПРАЙС-ЛИСТ ===
+# Цены на 15–25% ниже App Store / Google Play, с чистой маржой 21,5–25,9% на звёздах и 12,2–15,6% на Premium
+STARS_PACKAGES = [
+    {"id": "s50", "stars": 50, "price": 89, "label": "⭐ 50 звёзд — 89 ₽"},
+    {"id": "s100", "stars": 100, "price": 169, "label": "⭐ 100 звёзд — 169 ₽"},
+    {"id": "s250", "stars": 250, "price": 419, "label": "⭐ 250 звёзд — 419 ₽"},
+    {"id": "s500", "stars": 500, "price": 825, "label": "⭐ 500 звёзд — 825 ₽ (выгодно)"},
+    {"id": "s1000", "stars": 1000, "price": 1620, "label": "⭐ 1 000 звёзд — 1 620 ₽ 🔥"},
+    {"id": "s2500", "stars": 2500, "price": 3990, "label": "⭐ 2 500 звёзд — 3 990 ₽ 💎"},
+]
 
-router = Router()
+PREMIUM_PACKAGES = [
+    {"id": "p3", "months": 3, "price": 1190, "label": "💎 ТГ Премиум 3 мес. — 1 190 ₽ (397 ₽/мес)"},
+    {"id": "p6", "months": 6, "price": 1650, "label": "💎 ТГ Премиум 6 мес. — 1 650 ₽ 🔥 (275 ₽/мес)"},
+    {"id": "p12", "months": 12, "price": 2890, "label": "💎 ТГ Премиум 12 мес. — 2 890 ₽ (241 ₽/мес)"},
+]
+
+ALL_ITEMS = {
+    p["id"]: {"type": "stars", "title": f"{p['stars']} ⭐", "price": p["price"]}
+    for p in STARS_PACKAGES
+}
+ALL_ITEMS.update({
+    p["id"]: {"type": "premium", "title": f"Telegram Premium ({p['months']} мес.)", "price": p["price"]}
+    for p in PREMIUM_PACKAGES
+})
+
+pending_recipient = {}
 
 
-class BuyStarsState(StatesGroup):
-    waiting_custom_amount = State()
-    waiting_recipient = State()
-
-
-def format_rub(amount: float) -> str:
-    rounded = round(amount, 2)
-    if rounded.is_integer():
-        return f"{int(rounded):,}".replace(",", " ") + " ₽"
-    return f"{rounded:,.2f}".replace(",", " ") + " ₽"
-
-
-# --- База данных ---
-
-async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS orders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                recipient_username TEXT NOT NULL,
-                stars_amount INTEGER NOT NULL,
-                price_rub REAL NOT NULL,
-                payment_id TEXT,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
+# === БАЗА ДАННЫХ (SQLite) ===
+def init_db():
+    conn = sqlite3.connect("shop.db")
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            joined_giveaway INTEGER DEFAULT 0,
+            tickets INTEGER DEFAULT 0
         )
-        await db.commit()
-
-
-async def create_order(
-    user_id: int,
-    recipient_username: str,
-    stars_amount: int,
-    price_rub: float,
-    payment_id: str,
-) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            """
-            INSERT INTO orders (user_id, recipient_username, stars_amount, price_rub, payment_id, status)
-            VALUES (?, ?, ?, ?, ?, 'pending')
-            """,
-            (user_id, recipient_username, stars_amount, price_rub, payment_id),
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS orders (
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            buyer_username TEXT,
+            item_title TEXT,
+            price INTEGER,
+            recipient TEXT,
+            status TEXT DEFAULT 'pending'
         )
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_order(order_id: int) -> dict | None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM orders WHERE id = ?", (order_id,))
-        row = await cursor.fetchone()
-        return dict(row) if row else None
-
-
-async def update_order_status(order_id: int, status: str) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-        await db.commit()
-
-
-async def get_user_orders(user_id: int, limit: int = 10) -> list[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
         )
-        rows = await cursor.fetchall()
-        return [dict(r) for r in rows]
+    """)
+    conn.commit()
+    conn.close()
 
 
-# --- Платёжный модуль (ЮKassa или перевод по СБП / на карту РФ) ---
-
-class RubPaymentGateway:
-    @property
-    def is_yookassa(self) -> bool:
-        return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY)
-
-    async def create_payment(self, amount_rub: float, description: str) -> dict:
-        if not self.is_yookassa:
-            return {
-                "payment_id": f"sbp_{uuid.uuid4().hex[:8]}",
-                "pay_url": None,
-            }
-
-        auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
-        headers = {
-            "Idempotence-Key": str(uuid.uuid4()),
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
-            "capture": True,
-            "confirmation": {
-                "type": "redirect",
-                "return_url": f"https://t.me/{BOT_USERNAME}",
-            },
-            "description": description[:128],
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                "https://api.yookassa.ru/v3/payments",
-                auth=auth,
-                headers=headers,
-                json=payload,
-            ) as resp:
-                data = await resp.json()
-                if resp.status not in (200, 201):
-                    raise RuntimeError(f"YooKassa error: {data}")
-                return {
-                    "payment_id": str(data["id"]),
-                    "pay_url": data["confirmation"]["confirmation_url"],
-                }
-
-    async def check_yookassa_paid(self, payment_id: str) -> bool:
-        if not self.is_yookassa:
-            return False
-
-        auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"https://api.yookassa.ru/v3/payments/{payment_id}",
-                auth=auth,
-            ) as resp:
-                if resp.status != 200:
-                    return False
-                data = await resp.json()
-                return data.get("status") == "succeeded"
+def db_execute(query, params=(), fetchone=False, fetchall=False):
+    conn = sqlite3.connect("shop.db")
+    c = conn.cursor()
+    c.execute(query, params)
+    res = None
+    if fetchone:
+        res = c.fetchone()
+    elif fetchall:
+        res = c.fetchall()
+    conn.commit()
+    last_id = c.lastrowid
+    conn.close()
+    return res if (fetchone or fetchall) else last_id
 
 
-gateway = RubPaymentGateway()
+def get_admin_id():
+    if ENV_ADMIN_ID.isdigit():
+        return int(ENV_ADMIN_ID)
+    row = db_execute("SELECT value FROM settings WHERE key = 'admin_id'", fetchone=True)
+    return int(row[0]) if row else None
 
 
-# --- Клавиатуры ---
+def register_user(user):
+    existing = db_execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,), fetchone=True)
+    uname = f"@{user.username}" if user.username else f"id{user.id}"
+    if not existing:
+        db_execute(
+            "INSERT INTO users (user_id, username, joined_giveaway, tickets) VALUES (?, ?, 0, 0)",
+            (user.id, uname),
+        )
+    else:
+        db_execute("UPDATE users SET username = ? WHERE user_id = ?", (uname, user.id))
 
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Купить звёзды", callback_data="buy_stars")],
-            [InlineKeyboardButton(text="📦 Мои заказы", callback_data="my_orders")],
-            [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="info")],
-        ]
+
+def main_menu_kb():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row("⭐ Купить звёзды", "💎 ТГ Премиум")
+    kb.row("🎉 Розыгрыш 250 ⭐", "ℹ️ Как это работает")
+    return kb
+
+
+# === КОМАНДЫ ===
+@bot.message_handler(commands=["start"])
+def cmd_start(message):
+    register_user(message.from_user)
+
+    text = (
+        "🐆 <b>Добро пожаловать в Bars Stars Shop!</b>\n\n"
+        "Здесь можно быстро и выгодно купить <b>Telegram Stars</b> (от 89 ₽) и "
+        "<b>Telegram Premium</b> (от 1 190 ₽) по СБП — на <b>15–25% дешевле</b>, "
+        "чем в App Store и Google Play.\n\n"
+        "🎉 <b>Сейчас идёт розыгрыш 250 ⭐!</b>\n"
+        "Участие бесплатное, а за каждый заказ вы получаете <b>+3 билета</b>.\n\n"
+        "Выберите нужный раздел в меню ниже 👇"
+    )
+    bot.send_message(message.chat.id, text, reply_markup=main_menu_kb())
+
+
+@bot.message_handler(commands=["setadmin"])
+def cmd_setadmin(message):
+    current = get_admin_id()
+    if current and current != message.from_user.id:
+        bot.reply_to(message, "⛔ Администратор уже назначен.")
+        return
+    db_execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_id', ?)",
+        (str(message.from_user.id),),
+    )
+    bot.reply_to(
+        message,
+        f"✅ Вы назначены администратором!\nВаш ID: <code>{message.from_user.id}</code>\n\n"
+        "Совет: добавьте переменную <code>ADMIN_ID</code> с этим числом в Railway, "
+        "чтобы права админа сохранялись после каждого обновления кода.",
     )
 
 
-def packages_kb() -> InlineKeyboardMarkup:
-    rows = []
-    for i in range(0, len(PACKAGES), 2):
-        row = []
-        for amount in PACKAGES[i : i + 2]:
-            price = round(amount * PRICE_PER_STAR, 2)
-            row.append(
-                InlineKeyboardButton(
-                    text=f"⭐ {amount} — {format_rub(price)}",
-                    callback_data=f"pkg:{amount}",
+@bot.message_handler(commands=["stats"])
+def cmd_stats(message):
+    if message.from_user.id != get_admin_id():
+        return
+    total_users = db_execute("SELECT COUNT(*) FROM users", fetchone=True)[0]
+    gw_users = db_execute("SELECT COUNT(*) FROM users WHERE tickets > 0", fetchone=True)[0]
+    total_tickets = db_execute("SELECT COALESCE(SUM(tickets), 0) FROM users", fetchone=True)[0]
+    paid_orders = db_execute(
+        "SELECT COUNT(*), COALESCE(SUM(price), 0) FROM orders WHERE status IN ('paid', 'done')",
+        fetchone=True,
+    )
+    bot.send_message(
+        message.chat.id,
+        f"📊 <b>Статистика магазина</b>\n\n"
+        f"👥 Пользователей: <b>{total_users}</b>\n"
+        f"✅ Оплаченных заказов: <b>{paid_orders[0]}</b> на сумму <b>{paid_orders[1]} ₽</b>\n"
+        f"🎉 Участников розыгрыша: <b>{gw_users}</b> (билетов: <b>{total_tickets}</b>)\n\n"
+        f"Команды админа:\n"
+        f"/draw — выбрать 3 победителей розыгрыша\n"
+        f"/reset_giveaway — обнулить билеты для нового розыгрыша",
+    )
+
+
+@bot.message_handler(commands=["draw"])
+def cmd_draw(message):
+    if message.from_user.id != get_admin_id():
+        return
+    rows = db_execute("SELECT user_id, username, tickets FROM users WHERE tickets > 0", fetchall=True)
+    if not rows:
+        bot.send_message(message.chat.id, "Пока нет участников розыгрыша.")
+        return
+
+    pool = []
+    for uid, uname, t in rows:
+        pool.extend([(uid, uname, t)] * t)
+
+    winners = []
+    used_ids = set()
+    prizes = ["🥇 1 место — 150 ⭐", "🥈 2 место — 50 ⭐", "🥉 3 место — 50 ⭐"]
+
+    while len(winners) < min(3, len(rows)) and pool:
+        pick = random.choice(pool)
+        if pick[0] not in used_ids:
+            used_ids.add(pick[0])
+            winners.append(pick)
+
+    lines = ["🎉 <b>Итоги розыгрыша 250 ⭐:</b>\n"]
+    for idx, (uid, uname, t) in enumerate(winners):
+        lines.append(f"{prizes[idx]} — {uname} (ID: <code>{uid}</code>, билетов: {t})")
+    lines.append(
+        "\nОтправьте звёзды победителям через Fragment, "
+        "а затем при желании сбросьте билеты командой /reset_giveaway."
+    )
+    bot.send_message(message.chat.id, "\n".join(lines))
+
+
+@bot.message_handler(commands=["reset_giveaway"])
+def cmd_reset_giveaway(message):
+    if message.from_user.id != get_admin_id():
+        return
+    db_execute("UPDATE users SET tickets = 0, joined_giveaway = 0")
+    bot.send_message(message.chat.id, "♻️ Все билеты розыгрыша обнулены. Можно запускать новый этап!")
+
+
+# === МЕНЮ ПОКУПОК ===
+@bot.message_handler(func=lambda m: m.text == "⭐ Купить звёзды")
+def show_stars(message):
+    register_user(message.from_user)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for p in STARS_PACKAGES:
+        kb.add(types.InlineKeyboardButton(p["label"], callback_data=f"buy:{p['id']}"))
+    bot.send_message(
+        message.chat.id,
+        "⭐ <b>Выберите пакет Telegram Stars:</b>\n"
+        "Чем больше пакет, тем выгоднее цена за 1 ⭐. За любой заказ вы получите <b>+3 билета</b> в розыгрыш 250 ⭐!",
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "💎 ТГ Премиум")
+def show_premium(message):
+    register_user(message.from_user)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for p in PREMIUM_PACKAGES:
+        kb.add(types.InlineKeyboardButton(p["label"], callback_data=f"buy:{p['id']}"))
+    bot.send_message(
+        message.chat.id,
+        "💎 <b>Telegram Premium по выгодным ценам:</b>\n"
+        "Официальная подарочная подписка на ваш аккаунт или другу по <code>@username</code> — "
+        "без передачи пароля и без зарубежных карт.\n\n"
+        "🎟 За покупку подписки начисляем <b>+3 билета</b> в розыгрыш 250 ⭐!\n\n"
+        "Выберите срок подписки ниже 👇",
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "ℹ️ Как это работает")
+def show_help(message):
+    bot.send_message(
+        message.chat.id,
+        "ℹ️ <b>Как проходит покупка:</b>\n\n"
+        "1️⃣ Вы выбираете пакет звёзд или ТГ Премиум.\n"
+        "2️⃣ Указываете, кому отправить — себе или другу по <code>@username</code>.\n"
+        "3️⃣ Переводите сумму по СБП и нажимаете <b>«✅ Я оплатил»</b>.\n"
+        "4️⃣ В течение 1–10 минут заказ официально зачисляется на аккаунт Telegram.\n\n"
+        "🔒 Пароль и доступ к вашему аккаунту не требуются — нужен только ваш <code>@username</code>.",
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "🎉 Розыгрыш 250 ⭐")
+def show_giveaway(message):
+    register_user(message.from_user)
+    row = db_execute(
+        "SELECT joined_giveaway, tickets FROM users WHERE user_id = ?",
+        (message.from_user.id,),
+        fetchone=True,
+    )
+    joined, tickets = row if row else (0, 0)
+    total_part = db_execute("SELECT COUNT(*) FROM users WHERE tickets > 0", fetchone=True)[0]
+
+    kb = types.InlineKeyboardMarkup()
+    if not joined:
+        kb.add(types.InlineKeyboardButton("🎟 Участвовать бесплатно (+1 билет)", callback_data="gw_join"))
+
+    channel_step = f" и подпишитесь на наш канал {CHANNEL_USERNAME}" if CHANNEL_USERNAME else ""
+
+    text = (
+        "🎉 <b>РОЗЫГРЫШ 250 TELEGRAM STARS от Bars Stars Shop 🐆</b>\n\n"
+        "Разыгрываем 250 звёзд среди 3 победителей:\n"
+        "🥇 1 место — <b>150 ⭐</b>\n"
+        "🥈 2 место — <b>50 ⭐</b>\n"
+        "🥉 3 место — <b>50 ⭐</b>\n\n"
+        "📋 <b>Условия участия (бесплатно):</b>\n"
+        f"1️⃣ Нажмите кнопку <b>«🎟 Участвовать бесплатно»</b> ниже{channel_step} — вы сразу получите <b>+1 билет</b>.\n"
+        "2️⃣ Убедитесь, что в настройках вашего аккаунта Telegram установлен <code>@username</code> (он нужен для мгновенной отправки приза).\n\n"
+        "🎟 <b>Как увеличить шансы на победу:</b>\n"
+        "• За любой оплаченный заказ звёзд или Telegram Premium — <b>+3 билета</b> автоматически.\n\n"
+        "🏆 <b>Как определим победителей:</b>\n"
+        "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
+        f"• Итоги подведём <b>{GIVEAWAY_END_DATE}</b> случайным образом через систему бота.\n"
+        "• Призы отправим победителям сразу после подведения итогов прямо на аккаунт Telegram.\n\n"
+        f"📊 Ваши билеты: <b>{tickets}</b> | Всего участников: <b>{total_part}</b>"
+    )
+    bot.send_message(message.chat.id, text, reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "gw_join")
+def cb_gw_join(call):
+    if CHANNEL_USERNAME:
+        try:
+            member = bot.get_chat_member(CHANNEL_USERNAME, call.from_user.id)
+            if member.status in ("left", "kicked"):
+                bot.answer_callback_query(
+                    call.id,
+                    f"Сначала подпишитесь на канал {CHANNEL_USERNAME} и нажмите снова!",
+                    show_alert=True,
                 )
-            )
-        rows.append(row)
-    rows.append([InlineKeyboardButton(text="✏️ Ввести своё количество", callback_data="pkg:custom")])
-    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+                return
+        except Exception:
+            pass
 
-
-def recipient_kb(user_username: str | None) -> InlineKeyboardMarkup:
-    rows = []
-    if user_username:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"👤 Купить себе (@{user_username})",
-                    callback_data=f"recipient_self:{user_username}",
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton(text="⬅️ Отмена", callback_data="back_home")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-# --- Логика бота ---
-
-@router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(
-        "<b>Магазин Telegram Stars ⭐</b>\n\n"
-        f"Актуальный курс: <b>1 ⭐ = {format_rub(PRICE_PER_STAR)}</b>\n"
-        "Оплата в рублях по СБП или банковской картой РФ — без зарубежных карт и лишних комиссий.",
-        reply_markup=main_menu_kb(),
-    )
-
-
-@router.callback_query(F.data == "back_home")
-async def cb_back_home(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.message.edit_text(
-        "<b>Главное меню</b>\nВыберите действие:",
-        reply_markup=main_menu_kb(),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "info")
-async def cb_info(callback: CallbackQuery) -> None:
-    pay_method = (
-        "через ЮKassa (СБП и банковские карты РФ)"
-        if gateway.is_yookassa
-        else "переводом в рублях по СБП или на карту РФ"
-    )
-    await callback.message.edit_text(
-        "<b>Как купить звёзды:</b>\n"
-        "1. Выберите готовый пакет или укажите своё количество (от 50 ⭐).\n"
-        "2. Укажите <code>@username</code> получателя (себя или друга).\n"
-        f"3. Оплатите заказ {pay_method}.\n"
-        "4. После подтверждения оплаты звёзды придут на указанный аккаунт.",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home")]]
-        ),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "buy_stars")
-async def cb_buy_stars(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.message.edit_text(
-        f"Курс: <b>1 ⭐ = {format_rub(PRICE_PER_STAR)}</b>\n"
-        "Выберите пакет звёзд или укажите нужное количество вручную:",
-        reply_markup=packages_kb(),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "pkg:custom")
-async def cb_custom_amount(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(BuyStarsState.waiting_custom_amount)
-    await callback.message.edit_text(
-        f"Введите количество звёзд числом (от <b>{MIN_STARS}</b> до <b>{MAX_STARS:,}</b>):".replace(",", " "),
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Отмена", callback_data="back_home")]]
-        ),
-    )
-    await callback.answer()
-
-
-@router.message(BuyStarsState.waiting_custom_amount)
-async def process_custom_amount(message: Message, state: FSMContext) -> None:
-    text = (message.text or "").strip().replace(" ", "")
-    if not text.isdigit():
-        await message.answer("Введите целое число, например: <code>150</code>")
+    row = db_execute("SELECT joined_giveaway FROM users WHERE user_id = ?", (call.from_user.id,), fetchone=True)
+    if row and row[0] == 1:
+        bot.answer_callback_query(call.id, "Вы уже участвуете в розыгрыше!")
         return
 
-    amount = int(text)
-    if not (MIN_STARS <= amount <= MAX_STARS):
-        await message.answer(f"Количество должно быть от {MIN_STARS} до {MAX_STARS:,}.".replace(",", " "))
+    db_execute(
+        "UPDATE users SET joined_giveaway = 1, tickets = tickets + 1 WHERE user_id = ?",
+        (call.from_user.id,),
+    )
+    bot.answer_callback_query(call.id, "🎉 Вы в розыгрыше! Начислен +1 билет.")
+    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+    bot.send_message(
+        call.message.chat.id,
+        "✅ <b>Вы зарегистрированы в розыгрыше 250 ⭐!</b>\n"
+        "Оформите любой заказ в боте, чтобы получить ещё <b>+3 билета</b> и увеличить шансы на победу.",
+    )
+
+
+# === ОФОРМЛЕНИЕ ЗАКАЗА ===
+@bot.callback_query_handler(func=lambda c: c.data.startswith("buy:"))
+def cb_buy_item(call):
+    item_id = call.data.split(":")[1]
+    item = ALL_ITEMS.get(item_id)
+    if not item:
         return
-
-    price_rub = round(amount * PRICE_PER_STAR, 2)
-    await state.update_data(stars_amount=amount)
-    await state.set_state(BuyStarsState.waiting_recipient)
-    await message.answer(
-        f"Выбрано: <b>{amount} ⭐</b> на сумму <b>{format_rub(price_rub)}</b>\n\n"
-        "Отправьте <code>@username</code> получателя или нажмите кнопку ниже:",
-        reply_markup=recipient_kb(message.from_user.username),
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("👤 Купить себе", callback_data=f"for_self:{item_id}"),
+        types.InlineKeyboardButton("🎁 Купить другу (по @username)", callback_data=f"for_friend:{item_id}"),
+    )
+    bot.edit_message_text(
+        f"🛒 <b>Товар:</b> {item['title']}\n"
+        f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
+        "Кому отправить заказ?",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=kb,
     )
 
 
-@router.callback_query(F.data.startswith("pkg:"))
-async def cb_select_package(callback: CallbackQuery, state: FSMContext) -> None:
-    amount = int(callback.data.split(":")[1])
-    price_rub = round(amount * PRICE_PER_STAR, 2)
-    await state.update_data(stars_amount=amount)
-    await state.set_state(BuyStarsState.waiting_recipient)
-    await callback.message.edit_text(
-        f"Выбрано: <b>{amount} ⭐</b> на сумму <b>{format_rub(price_rub)}</b>\n\n"
-        "Отправьте <code>@username</code> получателя или нажмите кнопку ниже:",
-        reply_markup=recipient_kb(callback.from_user.username),
-    )
-    await callback.answer()
-
-
-async def create_and_send_invoice(
-    target: Message | CallbackQuery, state: FSMContext, recipient: str
-) -> None:
-    data = await state.get_data()
-    stars_amount = data["stars_amount"]
-    price_rub = round(stars_amount * PRICE_PER_STAR, 2)
-
-    payment = await gateway.create_payment(
-        amount_rub=price_rub,
-        description=f"Покупка {stars_amount} Telegram Stars для @{recipient}",
-    )
-    order_id = await create_order(
-        user_id=target.from_user.id,
-        recipient_username=recipient,
-        stars_amount=stars_amount,
-        price_rub=price_rub,
-        payment_id=payment["payment_id"],
-    )
-    await state.clear()
-
-    if gateway.is_yookassa and payment["pay_url"]:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=f"💳 Оплатить {format_rub(price_rub)}", url=payment["pay_url"])],
-                [InlineKeyboardButton(text="🔄 Проверить оплату", callback_data=f"check_yk:{order_id}")],
-                [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_home")],
-            ]
-        )
-        text = (
-            f"<b>Заказ #{order_id} создан</b>\n\n"
-            f"⭐ Количество: <b>{stars_amount}</b>\n"
-            f"👤 Получатель: <b>@{recipient}</b>\n"
-            f"💵 К оплате: <b>{format_rub(price_rub)}</b>\n\n"
-            "Нажмите кнопку ниже для оплаты по СБП или картой РФ, затем проверьте платёж."
-        )
-    else:
-        requisites_block = (
-            f"💳 <b>Реквизиты для перевода:</b>\n<code>{PAYMENT_DETAILS}</code>\n"
-            f"💬 Комментарий к переводу: <code>Заказ {order_id}</code>"
-            if PAYMENT_DETAILS
-            else "<i>(Тестовый режим: реквизиты ещё не добавлены — просто нажмите «✅ Я оплатил» для проверки)</i>"
-        )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Я оплатил", callback_data=f"sbp_paid:{order_id}")],
-                [InlineKeyboardButton(text="⬅️ В меню", callback_data="back_home")],
-            ]
-        )
-        text = (
-            f"<b>Заказ #{order_id} создан</b>\n\n"
-            f"⭐ Количество: <b>{stars_amount}</b>\n"
-            f"👤 Получатель: <b>@{recipient}</b>\n"
-            f"💵 К оплате: <b>{format_rub(price_rub)}</b>\n\n"
-            f"{requisites_block}\n\n"
-            "Переведите точную сумму и нажмите <b>«✅ Я оплатил»</b>."
-        )
-
-    if isinstance(target, CallbackQuery):
-        await target.message.edit_text(text, reply_markup=kb)
-        await target.answer()
-    else:
-        await target.answer(text, reply_markup=kb)
-
-
-@router.callback_query(F.data.startswith("recipient_self:"), BuyStarsState.waiting_recipient)
-async def cb_recipient_self(callback: CallbackQuery, state: FSMContext) -> None:
-    username = callback.data.split(":", 1)[1]
-    await create_and_send_invoice(callback, state, username)
-
-
-@router.message(BuyStarsState.waiting_recipient)
-async def process_recipient_text(message: Message, state: FSMContext) -> None:
-    raw = (message.text or "").strip().lstrip("@")
-    if not USERNAME_RE.match(raw):
-        await message.answer(
-            "Некорректный username. Используйте латиницу, цифры и «_» (от 5 символов), например: <code>@durov</code>"
+@bot.callback_query_handler(func=lambda c: c.data.startswith("for_self:"))
+def cb_for_self(call):
+    item_id = call.data.split(":")[1]
+    if not call.from_user.username:
+        bot.answer_callback_query(
+            call.id,
+            "У вас не задан @username в настройках Telegram! Установите его или выберите «Купить другу».",
+            show_alert=True,
         )
         return
-    await create_and_send_invoice(message, state, raw)
+    create_order_invoice(call.message.chat.id, call.from_user, item_id, f"@{call.from_user.username}")
+    bot.answer_callback_query(call.id)
 
 
-# --- Подтверждение оплаты по СБП / карте РФ ---
+@bot.callback_query_handler(func=lambda c: c.data.startswith("for_friend:"))
+def cb_for_friend(call):
+    item_id = call.data.split(":")[1]
+    pending_recipient[call.from_user.id] = item_id
+    bot.answer_callback_query(call.id)
+    bot.send_message(
+        call.message.chat.id,
+        "✍️ Отправьте в чат <b>@username</b> получателя (например, <code>@durov</code>):",
+    )
 
-@router.callback_query(F.data.startswith("sbp_paid:"))
-async def cb_sbp_paid(callback: CallbackQuery, bot: Bot) -> None:
-    order_id = int(callback.data.split(":")[1])
-    order = await get_order(order_id)
 
+@bot.message_handler(func=lambda m: m.from_user.id in pending_recipient)
+def handle_friend_username(message):
+    item_id = pending_recipient.pop(message.from_user.id)
+    raw = message.text.strip().split()[0]
+    if not raw.startswith("@"):
+        raw = "@" + raw
+    create_order_invoice(message.chat.id, message.from_user, item_id, raw)
+
+
+def create_order_invoice(chat_id, user, item_id, recipient):
+    item = ALL_ITEMS[item_id]
+    buyer_uname = f"@{user.username}" if user.username else f"id{user.id}"
+    order_id = db_execute(
+        "INSERT INTO orders (user_id, buyer_username, item_title, price, recipient, status) VALUES (?, ?, ?, ?, ?, 'pending')",
+        (user.id, buyer_uname, item["title"], item["price"], recipient),
+    )
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("✅ Я оплатил", callback_data=f"paid:{order_id}"))
+
+    text = (
+        f"🧾 <b>Заказ №{order_id}</b>\n\n"
+        f"📦 Товар: <b>{item['title']}</b>\n"
+        f"👤 Получатель: <code>{recipient}</code>\n"
+        f"💰 Сумма к переводу: <b>{item['price']} ₽</b>\n\n"
+        f"💳 <b>Реквизиты для оплаты (СБП):</b>\n<code>{PAYMENT_DETAILS}</code>\n\n"
+        "После перевода нажмите кнопку <b>«✅ Я оплатил»</b> ниже 👇"
+    )
+    bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("paid:"))
+def cb_user_paid(call):
+    order_id = int(call.data.split(":")[1])
+    order = db_execute(
+        "SELECT user_id, buyer_username, item_title, price, recipient, status FROM orders WHERE order_id = ?",
+        (order_id,),
+        fetchone=True,
+    )
+    if not order or order[5] != "pending":
+        bot.answer_callback_query(call.id, "Заявка уже отправлена на проверку.")
+        return
+
+    db_execute("UPDATE orders SET status = 'checking' WHERE order_id = ?", (order_id,))
+    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+    bot.send_message(
+        call.message.chat.id,
+        f"⏳ <b>Заказ №{order_id} передан на проверку оплаты.</b>\n"
+        "Как только перевод подтвердится, мы сразу отправим ваш заказ!",
+    )
+
+    admin_id = get_admin_id()
+    if admin_id:
+        kb = types.InlineKeyboardMarkup(row_width=1)
+        kb.add(
+            types.InlineKeyboardButton("✅ Оплата пришла, выдать", callback_data=f"adm_approve:{order_id}"),
+            types.InlineKeyboardButton("❌ Оплата не пришла", callback_data=f"adm_reject:{order_id}"),
+        )
+        bot.send_message(
+            admin_id,
+            f"🔔 <b>Новая оплата! Заказ №{order_id}</b>\n\n"
+            f"👤 Покупатель: {order[1]}\n"
+            f"📦 Товар: <b>{order[2]}</b>\n"
+            f"🎯 Получатель: <code>{order[4]}</code>\n"
+            f"💰 Сумма: <b>{order[3]} ₽</b>\n\n"
+            "Проверьте поступление в Сбере и нажмите кнопку ниже:",
+            reply_markup=kb,
+        )
+    bot.answer_callback_query(call.id, "Заявка отправлена администратору!")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_approve:"))
+def cb_adm_approve(call):
+    if call.from_user.id != get_admin_id():
+        return
+    order_id = int(call.data.split(":")[1])
+    order = db_execute(
+        "SELECT user_id, item_title, recipient FROM orders WHERE order_id = ?",
+        (order_id,),
+        fetchone=True,
+    )
     if not order:
-        await callback.answer("Заказ не найден.", show_alert=True)
-        return
-    if order["status"] != "pending":
-        await callback.answer("Заявка по этому заказу уже отправлена.", show_alert=True)
         return
 
-    await update_order_status(order_id, "waiting_admin")
-    await callback.message.edit_text(
-        f"⏳ <b>Заявка по заказу #{order_id} принята!</b>\n\n"
-        f"Проверяем поступление <b>{format_rub(order['price_rub'])}</b>.\n"
-        f"Как только оплата подтвердится, мы отправим <b>{order['stars_amount']} ⭐</b> "
-        f"на аккаунт <b>@{order['recipient_username']}</b> и пришлём уведомление сюда.",
-        reply_markup=main_menu_kb(),
+    db_execute("UPDATE orders SET status = 'paid' WHERE order_id = ?", (order_id,))
+    db_execute(
+        "UPDATE users SET tickets = tickets + 3, joined_giveaway = 1 WHERE user_id = ?",
+        (order[0],),
     )
-    await callback.answer("Заявка отправлена администратору!")
 
-    if ADMIN_ID:
-        buyer_tag = f"@{callback.from_user.username}" if callback.from_user.username else f"ID {order['user_id']}"
-        admin_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Оплата пришла, выдать", callback_data=f"admin_approve:{order_id}")],
-                [InlineKeyboardButton(text="❌ Оплата не поступила", callback_data=f"admin_reject:{order_id}")],
-            ]
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🚀 Заказ отправлен через Fragment", callback_data=f"adm_done:{order_id}"))
+    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=kb)
+
+    try:
+        bot.send_message(
+            order[0],
+            f"✅ <b>Оплата по заказу №{order_id} подтверждена!</b>\n"
+            f"Отправляем <b>{order[1]}</b> на <code>{order[2]}</code>.\n\n"
+            "🎟 Вам начислено <b>+3 билета</b> в розыгрыше 250 ⭐!",
         )
-        await bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(
-                f"💸 <b>Проверка оплаты по заказу #{order_id}</b>\n\n"
-                f"Покупатель: {buyer_tag} (<code>{order['user_id']}</code>)\n"
-                f"Получатель звёзд: <b>@{order['recipient_username']}</b>\n"
-                f"Количество: <b>{order['stars_amount']} ⭐</b>\n"
-                f"Ожидаемая сумма: <b>{format_rub(order['price_rub'])}</b>\n\n"
-                "Проверьте поступление денег в банке и нажмите кнопку ниже:"
-            ),
-            reply_markup=admin_kb,
-        )
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id, "Оплата подтверждена, +3 билета начислено!")
 
 
-# --- Проверка автооплаты ЮKassa ---
-
-@router.callback_query(F.data.startswith("check_yk:"))
-async def cb_check_yookassa(callback: CallbackQuery, bot: Bot) -> None:
-    order_id = int(callback.data.split(":")[1])
-    order = await get_order(order_id)
-
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_done:"))
+def cb_adm_done(call):
+    if call.from_user.id != get_admin_id():
+        return
+    order_id = int(call.data.split(":")[1])
+    order = db_execute(
+        "SELECT user_id, item_title, recipient FROM orders WHERE order_id = ?",
+        (order_id,),
+        fetchone=True,
+    )
     if not order:
-        await callback.answer("Заказ не найден.", show_alert=True)
-        return
-    if order["status"] in ("paid", "completed"):
-        await callback.answer("Этот заказ уже оплачен.", show_alert=True)
         return
 
-    is_paid = await gateway.check_yookassa_paid(order["payment_id"])
-    if not is_paid:
-        await callback.answer("Оплата ещё не поступила. Завершите платёж и попробуйте снова.", show_alert=True)
-        return
-
-    await update_order_status(order_id, "paid")
-    await callback.message.edit_text(
-        f"✅ <b>Оплата {format_rub(order['price_rub'])} по заказу #{order_id} подтверждена!</b>\n\n"
-        f"⭐ Звёзды ({order['stars_amount']} шт.) отправлены в обработку для <b>@{order['recipient_username']}</b>.",
-        reply_markup=main_menu_kb(),
+    db_execute("UPDATE orders SET status = 'done' WHERE order_id = ?", (order_id,))
+    bot.edit_message_text(
+        call.message.text + "\n\n🎉 <b>Статус: успешно выдано</b>",
+        call.message.chat.id,
+        call.message.message_id,
     )
-    await callback.answer("Оплата подтверждена!")
-
-    if ADMIN_ID:
-        admin_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="✅ Звёзды отправлены", callback_data=f"admin_done:{order_id}")]
-            ]
+    try:
+        bot.send_message(
+            order[0],
+            f"🎉 <b>Заказ №{order_id} выполнен!</b>\n"
+            f"<b>{order[1]}</b> уже отправлены на аккаунт <code>{order[2]}</code>.\n\n"
+            "Спасибо за покупку в <b>Bars Stars Shop</b>! Будем рады снова 🐆",
         )
-        await bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(
-                f"🔔 <b>Новый оплаченный заказ #{order_id} (ЮKassa)</b>\n\n"
-                f"Получатель: <b>@{order['recipient_username']}</b>\n"
-                f"Количество: <b>{order['stars_amount']} ⭐</b>\n"
-                f"Оплачено: <b>{format_rub(order['price_rub'])}</b>\n\n"
-                "Отправьте звёзды через fragment.com/stars и нажмите кнопку ниже:"
-            ),
-            reply_markup=admin_kb,
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id, "Заказ закрыт!")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("adm_reject:"))
+def cb_adm_reject(call):
+    if call.from_user.id != get_admin_id():
+        return
+    order_id = int(call.data.split(":")[1])
+    order = db_execute("SELECT user_id FROM orders WHERE order_id = ?", (order_id,), fetchone=True)
+    if not order:
+        return
+
+    db_execute("UPDATE orders SET status = 'rejected' WHERE order_id = ?", (order_id,))
+    bot.edit_message_text(
+        call.message.text + "\n\n❌ <b>Статус: отклонён (оплата не найдена)</b>",
+        call.message.chat.id,
+        call.message.message_id,
+    )
+    try:
+        bot.send_message(
+            order[0],
+            f"❌ <b>Оплата по заказу №{order_id} не найдена.</b>\n"
+            "Если вы перевели деньги, проверьте реквизиты и оформите заявку заново.",
         )
-
-
-@router.callback_query(F.data == "my_orders")
-async def cb_my_orders(callback: CallbackQuery) -> None:
-    orders = await get_user_orders(callback.from_user.id)
-    if not orders:
-        text = "У вас пока нет заказов."
-    else:
-        status_map = {
-            "pending": "⏳ Ожидает оплаты",
-            "waiting_admin": "🔎 Проверка оплаты",
-            "paid": "🔄 Оплачен, выдаём",
-            "completed": "✅ Выполнен",
-            "cancelled": "❌ Отменён",
-        }
-        lines = ["<b>Ваши последние заказы:</b>\n"]
-        for o in orders:
-            st = status_map.get(o["status"], o["status"])
-            lines.append(
-                f"#{o['id']} — <b>{o['stars_amount']} ⭐</b> → @{o['recipient_username']} "
-                f"({format_rub(o['price_rub'])}) | {st}"
-            )
-        text = "\n".join(lines)
-
-    await callback.message.edit_text(
-        text,
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="back_home")]]
-        ),
-    )
-    await callback.answer()
-
-
-# --- Кнопки администратора ---
-
-@router.callback_query(F.data.startswith("admin_approve:"))
-async def cb_admin_approve(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
-    order_id = int(callback.data.split(":")[1])
-    order = await get_order(order_id)
-    if not order or order["status"] in ("paid", "completed", "cancelled"):
-        await callback.answer("Статус заказа уже обновлён.", show_alert=True)
-        return
-
-    await update_order_status(order_id, "paid")
-    admin_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Звёзды отправлены", callback_data=f"admin_done:{order_id}")]
-        ]
-    )
-    base_text = callback.message.html_text or callback.message.text or ""
-    await callback.message.edit_text(
-        base_text + "\n\n<b>Статус: 💵 Оплата подтверждена. Отправьте звёзды на fragment.com/stars</b>",
-        reply_markup=admin_kb,
-    )
-    await callback.answer("Оплата подтверждена!")
-
-    await bot.send_message(
-        chat_id=order["user_id"],
-        text=(
-            f"✅ <b>Оплата по заказу #{order_id} подтверждена!</b>\n"
-            f"Отправляем <b>{order['stars_amount']} ⭐</b> на аккаунт <b>@{order['recipient_username']}</b>..."
-        ),
-    )
-
-
-@router.callback_query(F.data.startswith("admin_reject:"))
-async def cb_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
-    order_id = int(callback.data.split(":")[1])
-    order = await get_order(order_id)
-    if not order or order["status"] in ("completed", "cancelled"):
-        await callback.answer("Заказ уже закрыт.", show_alert=True)
-        return
-
-    await update_order_status(order_id, "cancelled")
-    base_text = callback.message.html_text or callback.message.text or ""
-    await callback.message.edit_text(base_text + "\n\n<b>Статус: ❌ Отклонено (оплата не найдена)</b>")
-    await callback.answer("Заказ отклонён.")
-
-    await bot.send_message(
-        chat_id=order["user_id"],
-        text=(
-            f"❌ <b>Заказ #{order_id} отклонён</b> — перевод на сумму "
-            f"<b>{format_rub(order['price_rub'])}</b> не поступил.\n"
-            "Если вы оплатили заказ, проверьте чек и оформите заявку заново."
-        ),
-    )
-
-
-@router.callback_query(F.data.startswith("admin_done:"))
-async def cb_admin_done(callback: CallbackQuery, bot: Bot) -> None:
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-
-    order_id = int(callback.data.split(":")[1])
-    order = await get_order(order_id)
-    if not order or order["status"] == "completed":
-        await callback.answer("Заказ уже закрыт.", show_alert=True)
-        return
-
-    await update_order_status(order_id, "completed")
-    base_text = callback.message.html_text or callback.message.text or ""
-    await callback.message.edit_text(base_text + "\n\n<b>Статус: 🎉 Звёзды успешно выданы</b>")
-    await callback.answer("Заказ закрыт!")
-
-    await bot.send_message(
-        chat_id=order["user_id"],
-        text=(
-            f"🎉 <b>Заказ #{order_id} выполнен!</b>\n"
-            f"<b>{order['stars_amount']} ⭐</b> отправлены на аккаунт <b>@{order['recipient_username']}</b>."
-        ),
-    )
-
-
-async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN не задан в Variables на Railway!")
-    logging.basicConfig(level=logging.INFO)
-    await init_db()
-
-    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher()
-    dp.include_router(router)
-    await dp.start_polling(bot)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id, "Заказ отклонён.")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    init_db()
+    logging.info("Bars Stars Shop запущен!")
+    bot.infinity_polling(skip_pending=True)
