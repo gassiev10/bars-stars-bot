@@ -4,7 +4,6 @@ import math
 import random
 import sqlite3
 import logging
-from datetime import datetime, timedelta
 import telebot
 from telebot import types
 
@@ -538,7 +537,7 @@ def cb_add_review(call):
 def cb_cancel_review(call):
     clear_states(call.from_user.id)
     bot.answer_callback_query(call.id, "Отменено")
-    bot.edit_message_text("Отправка отзыва отменена.", call.message.chat.id, call.message.message_id)
+    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
 
 
 @bot.message_handler(func=lambda m: m.from_user.id in pending_review)
@@ -560,10 +559,26 @@ def handle_new_review(message):
     else:
         amount_label = "Telegram Stars — 50 ⭐"
 
+    safe_text = html.escape(review_text)
     db_execute(
         "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
-        (amount_label, html.escape(review_text), ""),
+        (amount_label, safe_text, ""),
     )
+
+    # Показываем новый отзыв админу
+    admin_id = get_admin_id()
+    if admin_id:
+        buyer_uname = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
+        try:
+            bot.send_message(
+                admin_id,
+                "💬 <b>Новый отзыв в боте!</b>\n\n"
+                f"👤 От: {buyer_uname}\n"
+                f"📦 Товар: <b>{amount_label}</b>\n"
+                f"📝 Текст: {safe_text}",
+            )
+        except Exception:
+            pass
 
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("⭐ Посмотреть отзывы", callback_data="show_reviews"))
@@ -884,22 +899,32 @@ def cb_adm_done(call):
     if not order:
         return
 
+    buyer_id, item_title, recipient = order
     db_execute("UPDATE orders SET status = 'done' WHERE order_id = ?", (order_id,))
     bot.edit_message_text(
         call.message.text + "\n\n🎉 <b>Статус: успешно выдано</b>",
         call.message.chat.id,
         call.message.message_id,
     )
+
+    # Сразу включаем режим отзыва для покупателя
+    clear_states(buyer_id)
+    pending_review.add(buyer_id)
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("❌ Не сейчас", callback_data="cancel_review"))
+
     try:
         bot.send_message(
-            order[0],
+            buyer_id,
             f"🎉 <b>Заказ №{order_id} выполнен!</b>\n"
-            f"<b>{order[1]}</b> уже отправлены на аккаунт <code>{order[2]}</code>.\n\n"
-            "Спасибо за покупку в <b>Bars Stars Shop</b>! Будем рады снова 🐆",
+            f"<b>{item_title}</b> уже отправлены на аккаунт <code>{recipient}</code>.\n\n"
+            "Спасибо за покупку в <b>Bars Stars Shop</b>! 🐆\n\n"
+            "✍️ <b>Оставьте, пожалуйста, отзыв прямо сейчас</b> — просто напишите пару слов в ответ на это сообщение:",
+            reply_markup=kb,
         )
     except Exception:
         pass
-    bot.answer_callback_query(call.id, "Заказ закрыт!")
+    bot.answer_callback_query(call.id, "Заказ закрыт, покупателю отправлен запрос на отзыв!")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_reject:"))
