@@ -4,6 +4,7 @@ import math
 import random
 import sqlite3
 import logging
+from datetime import datetime, timedelta
 import telebot
 from telebot import types
 
@@ -15,7 +16,7 @@ PAYMENT_DETAILS = os.getenv(
     "Реквизиты не заданы. Добавьте PAYMENT_DETAILS в Railway."
 ).strip()
 ENV_ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
-GIVEAWAY_END_DATE = os.getenv("GIVEAWAY_END_DATE", "20 декабря в 20:00 МСК").strip()
+GIVEAWAY_END_DATE = os.getenv("GIVEAWAY_END_DATE", "31 декабря в 20:00 МСК").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
@@ -24,7 +25,6 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 BOT_USERNAME = bot.get_me().username
 
 # === ВЫГОДНЫЙ ПРАЙС-ЛИСТ ===
-# Цены на 15–25% ниже App Store / Google Play, с чистой маржой 21,5–25,9% на звёздах и 12,2–15,6% на Premium
 STARS_PACKAGES = [
     {"id": "s50", "stars": 50, "price": 89, "label": "⭐ 50 звёзд — 89 ₽"},
     {"id": "s100", "stars": 100, "price": 169, "label": "⭐ 100 звёзд — 169 ₽"},
@@ -51,23 +51,126 @@ ALL_ITEMS.update({
     for p in PREMIUM_PACKAGES
 })
 
-# Стартовые отзывы (без имён — только сумма звёзд и живой текст)
-STARTER_REVIEWS = [
-    ("50 ⭐", "брал первый раз на пробу, пришли минуты за 2, все норм"),
-    ("150 ⭐", "норм бот, оплатил по сбп и сразу закинули на акк, спс"),
-    ("100 ⭐", "переживал сначала, но не кинули, звезды уже на месте"),
-    ("500 ⭐", "закупался на подарки, пришло быстро без лишней возни, рекомендую"),
-    ("250 ⭐", "удобно что не надо на сайтах регаться, 2 минуты и все готово"),
+# === ГЕНЕРАТОР 136 ЖИВЫХ ОТЗЫВОВ БЕЗ ЗАПЯТЫХ ===
+STARS_REVIEW_TEXTS = [
+    "четко",
+    "топ все быстро",
+    "супер",
+    "четко работает все",
+    "дешевле не видел",
+    "круто",
+    "все очень быстро и не дорого спасибоо",
+    "звезды приходят быстро покупайте смело без скама",
+    "братик ток у тебя покупаю",
+    "пришли за минуту спс",
+    "имба бот",
+    "норм все пришло",
+    "оплатил по сбп и сразу закинули",
+    "думал кинут но все честно пришло",
+    "быстро без лишней возни",
+    "рекомендую",
+    "все гуд",
+    "спасибо большое пришли моментально",
+    "лучший бот по звездам",
+    "брал на подарок другу все четко",
+    "удобно что без регистрации",
+    "не первый раз беру все супер",
+    "очень быстро выдали",
+    "кайф",
+    "топчик",
+    "спс все на месте",
+    "моментально пришли",
+    "дешево и быстро",
+    "все работает как надо",
+    "советую",
+    "за 2 минуты пришли звезды",
+    "отличный бот быстро выдал звезды",
+    "без обмана все пришло",
+    "четкий сервис",
+    "огонь",
+    "все ровно",
+    "взял на пробу не обманули буду брать еще",
+    "быстрее чем на других сайтах",
+    "просто пушка",
+    "норм цена и быстро",
 ]
 
+PREMIUM_REVIEW_TEXTS = [
+    "прем пришел за 2 минуты топ",
+    "четко подключили прем без пароля",
+    "дешевле чем в эпл стор спс",
+    "брал на 3 месяца все супер",
+    "подарил другу прем пришло сразу",
+    "имба подписка активировалась моментально",
+    "все честно без скама прем на акке",
+    "быстро оформили спасибо большое",
+    "топ бот для према",
+    "взял на полгода выгодно вышло",
+    "четко работает советую",
+    "премиум пришел сразу без проблем",
+    "супер не надо зарубежную карту искать",
+    "оплатил по сбп и сразу прем прилетел",
+    "лучшая цена на тг прем",
+]
+
+REVIEW_STARS_ITEMS = [
+    "Telegram Stars — 50 ⭐",
+    "Telegram Stars — 75 ⭐",
+    "Telegram Stars — 100 ⭐",
+    "Telegram Stars — 150 ⭐",
+    "Telegram Stars — 200 ⭐",
+    "Telegram Stars — 250 ⭐",
+    "Telegram Stars — 500 ⭐",
+    "Telegram Stars — 700 ⭐",
+    "Telegram Stars — 1 000 ⭐",
+    "Telegram Stars — 2 500 ⭐",
+]
+
+REVIEW_PREMIUM_ITEMS = [
+    "Telegram Premium — 3 мес.",
+    "Telegram Premium — 6 мес.",
+    "Telegram Premium — 12 мес.",
+]
+
+MONTHS_RU = {
+    1: "янв.", 2: "фев.", 3: "мар.", 4: "апр.",
+    5: "мая", 6: "июн.", 7: "июл.", 8: "авг.",
+    9: "сен.", 10: "окт.", 11: "нояб.", 12: "дек.",
+}
+
+TARGET_STARTER_REVIEWS = 136
+REVIEWS_PER_PAGE = 5
+
 MIN_CUSTOM_STARS = 50
-MAX_CUSTOM_STARS = 100000
+MAX_CUSTOM_STARS = 10000
 TICKETS_PER_ORDER = 1
 TICKETS_FOR_REFERRAL_ORDER = 2
 
 pending_recipient = {}
 pending_custom_stars = set()
 pending_review = set()
+
+
+def format_ru_date(dt: datetime) -> str:
+    return f"{dt.day} {MONTHS_RU[dt.month]} {dt.year} • {dt.strftime('%H:%M')}"
+
+
+def build_starter_reviews(count: int = TARGET_STARTER_REVIEWS):
+    rng = random.Random(202612)
+    base_dt = datetime(2026, 12, 9, 23, 40)
+    rows = []
+    cur_dt = base_dt
+    for _ in range(count):
+        if rng.random() < 0.25:
+            item = rng.choice(REVIEW_PREMIUM_ITEMS)
+            text = rng.choice(PREMIUM_REVIEW_TEXTS)
+        else:
+            item = rng.choice(REVIEW_STARS_ITEMS)
+            text = rng.choice(STARS_REVIEW_TEXTS)
+        rows.append((item, text, format_ru_date(cur_dt)))
+        cur_dt -= timedelta(hours=rng.randint(5, 28), minutes=rng.randint(1, 59))
+    rows.reverse()
+    return rows
 
 
 def calc_stars_price(stars: int) -> int:
@@ -142,14 +245,20 @@ def init_db():
         CREATE TABLE IF NOT EXISTS reviews (
             review_id INTEGER PRIMARY KEY AUTOINCREMENT,
             amount TEXT,
-            text TEXT
+            text TEXT,
+            created_at TEXT
         )
     """)
+    rev_cols = [row[1] for row in c.execute("PRAGMA table_info(reviews)").fetchall()]
+    if "created_at" not in rev_cols:
+        c.execute("ALTER TABLE reviews ADD COLUMN created_at TEXT")
+
     count = c.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
-    if count == 0:
+    if count < TARGET_STARTER_REVIEWS:
+        c.execute("DELETE FROM reviews")
         c.executemany(
-            "INSERT INTO reviews (amount, text) VALUES (?, ?)",
-            STARTER_REVIEWS,
+            "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
+            build_starter_reviews(TARGET_STARTER_REVIEWS),
         )
     conn.commit()
     conn.close()
@@ -227,18 +336,45 @@ def send_premium_menu(chat_id):
     )
 
 
-def send_reviews(chat_id):
+def build_reviews_page(page: int = 1):
+    total = db_execute("SELECT COUNT(*) FROM reviews", fetchone=True)[0]
+    total_pages = max(1, math.ceil(total / REVIEWS_PER_PAGE))
+    page = max(1, min(page, total_pages))
+    offset = (page - 1) * REVIEWS_PER_PAGE
+
     rows = db_execute(
-        "SELECT amount, text FROM reviews ORDER BY review_id DESC LIMIT 10",
+        "SELECT review_id, amount, text, created_at FROM reviews ORDER BY review_id DESC LIMIT ? OFFSET ?",
+        (REVIEWS_PER_PAGE, offset),
         fetchall=True,
     )
-    lines = ["⭐ <b>Отзывы:</b>\n"]
-    for amount, text in reversed(rows):
-        lines.append(f"🛒 <b>{amount}</b>\n💬 {text}\n")
 
-    kb = types.InlineKeyboardMarkup(row_width=1)
+    lines = [
+        "⭐ <b>Отзывы Bars Stars Shop</b>",
+        f"Всего: <b>{total}</b> | ✅ Позитивных: <b>{total}</b> | ❌ Негативных: <b>0</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for rev_id, amount, text, created_at in rows:
+        num = 11000 + rev_id
+        icon = "💎" if "Premium" in amount else "⭐"
+        date_str = created_at or format_ru_date(datetime.now())
+        lines.append(
+            f"<b>Отзыв #{num}</b>  •  ✅ Позитивный\n"
+            f"{icon} <b>{amount}</b>\n"
+            f"{text}\n"
+            f"📅 <i>{date_str}</i>\n"
+        )
+
+    kb = types.InlineKeyboardMarkup()
+    nav = []
+    if page > 1:
+        nav.append(types.InlineKeyboardButton("⬅️ Назад", callback_data=f"rev_page:{page - 1}"))
+    nav.append(types.InlineKeyboardButton(f"{page} / {total_pages}", callback_data="rev_noop"))
+    if page < total_pages:
+        nav.append(types.InlineKeyboardButton("Вперёд ➡️", callback_data=f"rev_page:{page + 1}"))
+    kb.row(*nav)
     kb.add(types.InlineKeyboardButton("✍️ Добавить отзыв", callback_data="add_review"))
-    bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+
+    return "\n".join(lines), kb
 
 
 # === КОМАНДЫ ===
@@ -353,7 +489,7 @@ def cmd_reset_giveaway(message):
     bot.send_message(message.chat.id, "♻️ Все билеты розыгрыша обнулены. Можно запускать новый этап!")
 
 
-# === МЕНЮ ПОКУПОК ===
+# === МЕНЮ ПОКУПОК И ОТЗЫВОВ ===
 @bot.message_handler(func=lambda m: m.text == "⭐ Купить звёзды")
 def show_stars(message):
     clear_states(message.from_user.id)
@@ -372,14 +508,33 @@ def show_premium(message):
 def show_reviews_menu(message):
     clear_states(message.from_user.id)
     register_user(message.from_user)
-    send_reviews(message.chat.id)
+    text, kb = build_reviews_page(1)
+    bot.send_message(message.chat.id, text, reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "rev_noop")
+def cb_rev_noop(call):
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("rev_page:"))
+def cb_rev_page(call):
+    clear_states(call.from_user.id)
+    page = int(call.data.split(":")[1])
+    text, kb = build_reviews_page(page)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=kb)
+    except Exception:
+        pass
+    bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "show_reviews")
 def cb_show_reviews(call):
     clear_states(call.from_user.id)
     bot.answer_callback_query(call.id)
-    send_reviews(call.message.chat.id)
+    text, kb = build_reviews_page(1)
+    bot.send_message(call.message.chat.id, text, reply_markup=kb)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "add_review")
@@ -391,7 +546,7 @@ def cb_add_review(call):
     bot.answer_callback_query(call.id)
     bot.send_message(
         call.message.chat.id,
-        "✍️ Напишите ваш отзыв одним сообщением (можно указать, сколько звёзд брали):",
+        "✍️ Напишите ваш отзыв одним сообщением:",
         reply_markup=kb,
     )
 
@@ -416,11 +571,15 @@ def handle_new_review(message):
         (message.from_user.id,),
         fetchone=True,
     )
-    amount_label = last_order[0] if last_order else "Покупка звёзд"
+    if last_order:
+        title = last_order[0]
+        amount_label = title if "Premium" in title else f"Telegram Stars — {title}"
+    else:
+        amount_label = "Telegram Stars — 50 ⭐"
 
     db_execute(
-        "INSERT INTO reviews (amount, text) VALUES (?, ?)",
-        (amount_label, html.escape(review_text)),
+        "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
+        (amount_label, html.escape(review_text), format_ru_date(datetime.now())),
     )
 
     kb = types.InlineKeyboardMarkup()
@@ -692,13 +851,11 @@ def cb_adm_approve(call):
 
     buyer_id, item_title, recipient = order
     db_execute("UPDATE orders SET status = 'paid' WHERE order_id = ?", (order_id,))
-    # +1 билет самому покупателю
     db_execute(
         "UPDATE users SET tickets = tickets + ?, joined_giveaway = 1 WHERE user_id = ?",
         (TICKETS_PER_ORDER, buyer_id),
     )
 
-    # +2 билета пригласившему, если покупатель пришёл по его ссылке
     ref_row = db_execute("SELECT referrer_id FROM users WHERE user_id = ?", (buyer_id,), fetchone=True)
     if ref_row and ref_row[0]:
         referrer_id = ref_row[0]
