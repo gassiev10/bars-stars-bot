@@ -354,7 +354,6 @@ def show_giveaway(message):
         fetchone=True,
     )
     tickets = row[0] if row else 0
-    total_part = db_execute("SELECT COUNT(*) FROM users WHERE tickets > 0", fetchone=True)[0]
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{message.from_user.id}"
 
     kb = types.InlineKeyboardMarkup(row_width=1)
@@ -376,7 +375,7 @@ def show_giveaway(message):
         "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
         f"• Итоги подведём <b>{GIVEAWAY_END_DATE}</b> случайным образом через систему бота.\n"
         "• Призы отправим сразу на ваш <code>@username</code> в Telegram.\n\n"
-        f"📊 Ваши билеты: <b>{tickets}</b> | Всего участников: <b>{total_part}</b>\n\n"
+        f"📊 Ваши билеты: <b>{tickets}</b>\n\n"
         f"🔗 <b>Ваша ссылка для друзей:</b>\n<code>{ref_link}</code>"
     )
     bot.send_message(message.chat.id, text, reply_markup=kb)
