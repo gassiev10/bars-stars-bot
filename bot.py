@@ -26,7 +26,7 @@ dp = Dispatcher()
 users_tickets = {}  # {user_id: кол-во билетов}
 referred_by = {}    # {user_id: referrer_id}
 
-# Стартовые отзывы (только сумма звёзд и текст)
+# Стартовые отзывы (без имён — только сумма звёзд и живой текст)
 REVIEWS = [
     {
         "amount": "50 ⭐",
