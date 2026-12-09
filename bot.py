@@ -20,6 +20,7 @@ if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+BOT_USERNAME = bot.get_me().username
 
 # === ВЫГОДНЫЙ ПРАЙС-ЛИСТ ===
 # Цены на 15–25% ниже App Store / Google Play, с чистой маржой 21,5–25,9% на звёздах и 12,2–15,6% на Premium
@@ -52,6 +53,7 @@ ALL_ITEMS.update({
 MIN_CUSTOM_STARS = 50
 MAX_CUSTOM_STARS = 100000
 TICKETS_PER_ORDER = 1
+TICKETS_FOR_REFERRAL_ORDER = 3
 
 pending_recipient = {}
 pending_custom_stars = set()
@@ -98,10 +100,15 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
             username TEXT,
+            referrer_id INTEGER,
             joined_giveaway INTEGER DEFAULT 0,
             tickets INTEGER DEFAULT 0
         )
     """)
+    cols = [row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()]
+    if "referrer_id" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN referrer_id INTEGER")
+
     c.execute("""
         CREATE TABLE IF NOT EXISTS orders (
             order_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,13 +152,15 @@ def get_admin_id():
     return int(row[0]) if row else None
 
 
-def register_user(user):
-    existing = db_execute("SELECT user_id FROM users WHERE user_id = ?", (user.id,), fetchone=True)
+def register_user(user, referrer_id=None):
+    existing = db_execute("SELECT user_id, referrer_id FROM users WHERE user_id = ?", (user.id,), fetchone=True)
     uname = f"@{user.username}" if user.username else f"id{user.id}"
+    valid_ref = referrer_id if (referrer_id and referrer_id != user.id) else None
+
     if not existing:
         db_execute(
-            "INSERT INTO users (user_id, username, joined_giveaway, tickets) VALUES (?, ?, 0, 0)",
-            (user.id, uname),
+            "INSERT INTO users (user_id, username, referrer_id, joined_giveaway, tickets) VALUES (?, ?, ?, 0, 0)",
+            (user.id, uname, valid_ref),
         )
     else:
         db_execute("UPDATE users SET username = ? WHERE user_id = ?", (uname, user.id))
@@ -196,7 +205,14 @@ def send_premium_menu(chat_id):
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     clear_states(message.from_user.id)
-    register_user(message.from_user)
+    args = (message.text or "").split()
+    ref_id = None
+    if len(args) > 1 and args[1].startswith("ref_"):
+        raw = args[1].replace("ref_", "", 1)
+        if raw.isdigit():
+            ref_id = int(raw)
+
+    register_user(message.from_user, ref_id)
 
     text = (
         "🐆 <b>Добро пожаловать в Bars Stars Shop!</b>\n\n"
@@ -204,7 +220,8 @@ def cmd_start(message):
         "<b>Telegram Premium</b> (от 1 190 ₽) по СБП — на <b>15–25% дешевле</b>, "
         "чем в App Store и Google Play.\n\n"
         "🎉 <b>Сейчас идёт розыгрыш 250 ⭐ среди покупателей!</b>\n"
-        f"За каждый оплаченный заказ вы автоматически получаете <b>+{TICKETS_PER_ORDER} билет</b>.\n\n"
+        f"• За ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>\n"
+        f"• За покупку приглашённого друга — сразу <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> 🔥\n\n"
         "Выберите нужный раздел в меню ниже 👇"
     )
     bot.send_message(message.chat.id, text, reply_markup=main_menu_kb())
@@ -321,7 +338,8 @@ def show_help(message):
         "2️⃣ Указываете, кому отправить — себе или другу по <code>@username</code>.\n"
         "3️⃣ Переводите сумму по СБП и нажимаете <b>«✅ Я оплатил»</b>.\n"
         "4️⃣ В течение 1–10 минут заказ официально зачисляется на аккаунт Telegram.\n\n"
-        f"🎟 За каждый оплаченный заказ вы автоматически получаете <b>+{TICKETS_PER_ORDER} билет</b> в розыгрыш 250 ⭐!\n"
+        f"🎟 За каждый оплаченный заказ вы получаете <b>+{TICKETS_PER_ORDER} билет</b>, "
+        f"а за покупку приглашённого друга — <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> в розыгрыш 250 ⭐!\n"
         "🔒 Пароль и доступ к вашему аккаунту не требуются — нужен только ваш <code>@username</code>.",
     )
 
@@ -337,6 +355,7 @@ def show_giveaway(message):
     )
     tickets = row[0] if row else 0
     total_part = db_execute("SELECT COUNT(*) FROM users WHERE tickets > 0", fetchone=True)[0]
+    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{message.from_user.id}"
 
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
@@ -350,17 +369,15 @@ def show_giveaway(message):
         "🥇 1 место — <b>150 ⭐</b>\n"
         "🥈 2 место — <b>50 ⭐</b>\n"
         "🥉 3 место — <b>50 ⭐</b>\n\n"
-        "📋 <b>Условия участия:</b>\n"
-        "1️⃣ Совершите любую покупку звёзд (от 50 ⭐) или Telegram Premium в этом боте.\n"
-        f"2️⃣ После подтверждения оплаты вам автоматически начислится <b>+{TICKETS_PER_ORDER} билет</b>.\n"
-        "3️⃣ Убедитесь, что в настройках вашего аккаунта Telegram установлен <code>@username</code> (он нужен для мгновенной отправки приза).\n\n"
-        "🎟 <b>Как увеличить шансы на победу:</b>\n"
-        f"• Билеты выдаются <b>только за покупки</b> — каждый новый оплаченный заказ даёт ещё <b>+{TICKETS_PER_ORDER} билет</b> (без ограничений).\n"
-        "• Чем больше у вас билетов, тем выше шанс выиграть!\n\n"
+        "🎟 <b>Как получить билеты (только за покупки):</b>\n"
+        f"• За каждый ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>.\n"
+        f"• Если по вашей ссылке придёт друг и сделает покупку — вам автоматически начислится сразу <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b>! 🔥\n\n"
         "🏆 <b>Как определим победителей:</b>\n"
+        "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
         f"• Итоги подведём <b>{GIVEAWAY_END_DATE}</b> случайным образом через систему бота.\n"
-        "• Призы отправим победителям сразу после подведения итогов прямо на аккаунт Telegram.\n\n"
-        f"📊 Ваши билеты: <b>{tickets}</b> | Всего участников: <b>{total_part}</b>"
+        "• Призы отправим сразу на ваш <code>@username</code> в Telegram.\n\n"
+        f"📊 Ваши билеты: <b>{tickets}</b> | Всего участников: <b>{total_part}</b>\n\n"
+        f"🔗 <b>Ваша ссылка для друзей:</b>\n<code>{ref_link}</code>"
     )
     bot.send_message(message.chat.id, text, reply_markup=kb)
 
@@ -574,11 +591,30 @@ def cb_adm_approve(call):
     if not order:
         return
 
+    buyer_id, item_title, recipient = order
     db_execute("UPDATE orders SET status = 'paid' WHERE order_id = ?", (order_id,))
+    # +1 билет самому покупателю
     db_execute(
         "UPDATE users SET tickets = tickets + ?, joined_giveaway = 1 WHERE user_id = ?",
-        (TICKETS_PER_ORDER, order[0]),
+        (TICKETS_PER_ORDER, buyer_id),
     )
+
+    # +3 билета пригласившему, если покупатель пришёл по его ссылке
+    ref_row = db_execute("SELECT referrer_id FROM users WHERE user_id = ?", (buyer_id,), fetchone=True)
+    if ref_row and ref_row[0]:
+        referrer_id = ref_row[0]
+        db_execute(
+            "UPDATE users SET tickets = tickets + ?, joined_giveaway = 1 WHERE user_id = ?",
+            (TICKETS_FOR_REFERRAL_ORDER, referrer_id),
+        )
+        try:
+            bot.send_message(
+                referrer_id,
+                f"🔥 <b>+{TICKETS_FOR_REFERRAL_ORDER} билета в розыгрыше 250 ⭐!</b>\n"
+                "Приглашённый вами друг только что оплатил заказ.",
+            )
+        except Exception:
+            pass
 
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🚀 Заказ отправлен через Fragment", callback_data=f"adm_done:{order_id}"))
@@ -586,14 +622,14 @@ def cb_adm_approve(call):
 
     try:
         bot.send_message(
-            order[0],
+            buyer_id,
             f"✅ <b>Оплата по заказу №{order_id} подтверждена!</b>\n"
-            f"Отправляем <b>{order[1]}</b> на <code>{order[2]}</code>.\n\n"
+            f"Отправляем <b>{item_title}</b> на <code>{recipient}</code>.\n\n"
             f"🎟 Вам начислен <b>+{TICKETS_PER_ORDER} билет</b> в розыгрыше 250 ⭐!",
         )
     except Exception:
         pass
-    bot.answer_callback_query(call.id, f"Оплата подтверждена, +{TICKETS_PER_ORDER} билет начислен!")
+    bot.answer_callback_query(call.id, "Оплата подтверждена, билеты начислены!")
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_done:"))
