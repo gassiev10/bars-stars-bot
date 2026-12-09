@@ -1,331 +1,221 @@
-import asyncio
+import os
+import html
+import math
+import random
+import sqlite3
 import logging
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
+import telebot
+from telebot import types
 
-# ================= НАСТРОЙКИ =================
-BOT_TOKEN = "ВСТАВЬ_СЮДА_ТОКЕН_БОТА"
-ADMIN_ID = 123456789  # Вставь свой Telegram ID (можно узнать в @userinfobot)
-SUPPORT_USERNAME = "@TAM_1264"
-PAYMENT_INFO = (
-    "💳 <b>Реквизиты для оплаты (СБП):</b>\n"
-    "Банк: Сбербанк\n"
-    "Номер: <code>+7 900 000-00-00</code>\n"
-    "Получатель: Имя Ф.\n\n"
-    "⚠️ <i>Комментарий к переводу оставляйте пустым!</i>"
-)
-# =============================================
+logging.basicConfig(level=logging.INFO)
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+PAYMENT_DETAILS = os.getenv(
+    "PAYMENT_DETAILS",
+    "Реквизиты не заданы. Добавьте PAYMENT_DETAILS в Railway."
+).strip()
+ENV_ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
+GIVEAWAY_END_DATE = os.getenv("GIVEAWAY_END_DATE", "20 декабря в 20:00 МСК").strip()
 
-# База пользователей и рефералов (в памяти)
-users_tickets = {}  # {user_id: кол-во билетов}
-referred_by = {}    # {user_id: referrer_id}
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
 
-# Стартовые отзывы (без имён — только сумма звёзд и живой текст)
-REVIEWS = [
-    {
-        "amount": "50 ⭐",
-        "text": "брал первый раз на пробу, пришли минуты за 2, все норм"
-    },
-    {
-        "amount": "150 ⭐",
-        "text": "норм бот, оплатил по сбп и сразу закинули на акк, спс"
-    },
-    {
-        "amount": "100 ⭐",
-        "text": "переживал сначала, но не кинули, звезды уже на месте"
-    },
-    {
-        "amount": "500 ⭐",
-        "text": "закупался на подарки, пришло быстро без лишней возни, рекомендую"
-    },
-    {
-        "amount": "250 ⭐",
-        "text": "удобно что не надо на сайтах регаться, 2 минуты и все готово"
-    }
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+BOT_USERNAME = bot.get_me().username
+
+# === ВЫГОДНЫЙ ПРАЙС-ЛИСТ ===
+# Цены на 15–25% ниже App Store / Google Play, с чистой маржой 21,5–25,9% на звёздах и 12,2–15,6% на Premium
+STARS_PACKAGES = [
+    {"id": "s50", "stars": 50, "price": 89, "label": "⭐ 50 звёзд — 89 ₽"},
+    {"id": "s100", "stars": 100, "price": 169, "label": "⭐ 100 звёзд — 169 ₽"},
+    {"id": "s250", "stars": 250, "price": 419, "label": "⭐ 250 звёзд — 419 ₽"},
+    {"id": "s500", "stars": 500, "price": 825, "label": "⭐ 500 звёзд — 825 ₽ (выгодно)"},
+    {"id": "s1000", "stars": 1000, "price": 1620, "label": "⭐ 1 000 звёзд — 1 620 ₽ 🔥"},
+    {"id": "s2500", "stars": 2500, "price": 3990, "label": "⭐ 2 500 звёзд — 3 990 ₽ 💎"},
 ]
 
-# Цены
-STARS_PRICES = {
-    "50": ("50 ⭐", "95 ₽"),
-    "100": ("100 ⭐", "190 ₽"),
-    "250": ("250 ⭐", "470 ₽"),
-    "500": ("500 ⭐", "920 ₽"),
-    "1000": ("1 000 ⭐", "1 800 ₽"),
+PREMIUM_PACKAGES = [
+    {"id": "p3", "months": 3, "price": 1190, "label": "💎 ТГ Премиум 3 мес. — 1 190 ₽ (397 ₽/мес)"},
+    {"id": "p6", "months": 6, "price": 1650, "label": "💎 ТГ Премиум 6 мес. — 1 650 ₽ 🔥 (275 ₽/мес)"},
+    {"id": "p12", "months": 12, "price": 2890, "label": "💎 ТГ Премиум 12 мес. — 2 890 ₽ (241 ₽/мес)"},
+]
+
+EXACT_STARS_PRICES = {p["stars"]: p["price"] for p in STARS_PACKAGES}
+
+ALL_ITEMS = {
+    p["id"]: {"type": "stars", "title": f"{p['stars']} ⭐", "price": p["price"]}
+    for p in STARS_PACKAGES
 }
+ALL_ITEMS.update({
+    p["id"]: {"type": "premium", "title": f"Telegram Premium ({p['months']} мес.)", "price": p["price"]}
+    for p in PREMIUM_PACKAGES
+})
 
-PREMIUM_PRICES = {
-    "3m": ("Premium 3 мес.", "1 190 ₽"),
-    "6m": ("Premium 6 мес.", "1 690 ₽"),
-    "12m": ("Premium 12 мес.", "2 990 ₽"),
-}
+# Стартовые отзывы (без имён — только сумма звёзд и живой текст)
+STARTER_REVIEWS = [
+    ("50 ⭐", "брал первый раз на пробу, пришли минуты за 2, все норм"),
+    ("150 ⭐", "норм бот, оплатил по сбп и сразу закинули на акк, спс"),
+    ("100 ⭐", "переживал сначала, но не кинули, звезды уже на месте"),
+    ("500 ⭐", "закупался на подарки, пришло быстро без лишней возни, рекомендую"),
+    ("250 ⭐", "удобно что не надо на сайтах регаться, 2 минуты и все готово"),
+]
 
+MIN_CUSTOM_STARS = 50
+MAX_CUSTOM_STARS = 100000
+TICKETS_PER_ORDER = 1
+TICKETS_FOR_REFERRAL_ORDER = 2
 
-class OrderState(StatesGroup):
-    waiting_for_username = State()
-
-
-class ReviewState(StatesGroup):
-    waiting_for_text = State()
-
-
-# ================= КЛАВИАТУРЫ =================
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⭐ Купить Звёзды", callback_data="buy_stars")],
-        [InlineKeyboardButton(text="👑 Купить Premium", callback_data="buy_premium")],
-        [
-            InlineKeyboardButton(text="🎟 Розыгрыш", callback_data="raffle"),
-            InlineKeyboardButton(text="⭐ Отзывы", callback_data="show_reviews")
-        ],
-        [InlineKeyboardButton(text="🆘 Поддержка", url=f"https://t.me/{SUPPORT_USERNAME.lstrip('@')}")]
-    ])
+pending_recipient = {}
+pending_custom_stars = set()
+pending_review = set()
 
 
-def back_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_to_menu")]
-    ])
+def calc_stars_price(stars: int) -> int:
+    if stars in EXACT_STARS_PRICES:
+        return EXACT_STARS_PRICES[stars]
+    if stars < 100:
+        return min(169, max(89, math.ceil(stars * 1.75)))
+    if stars < 250:
+        return min(419, math.ceil(stars * 1.69))
+    if stars < 500:
+        return min(825, math.ceil(stars * 1.67))
+    if stars < 1000:
+        return min(1620, math.ceil(stars * 1.65))
+    if stars < 2500:
+        return min(3990, math.ceil(stars * 1.62))
+    return math.ceil(stars * 1.60)
 
 
-def reviews_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✍️ Добавить отзыв", callback_data="add_review")],
-        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_to_menu")]
-    ])
+def get_item_info(item_id: str):
+    if item_id in ALL_ITEMS:
+        return ALL_ITEMS[item_id]
+    if item_id.startswith("custom_"):
+        raw = item_id.replace("custom_", "", 1)
+        if raw.isdigit():
+            stars = int(raw)
+            if MIN_CUSTOM_STARS <= stars <= MAX_CUSTOM_STARS:
+                return {"type": "stars", "title": f"{stars} ⭐", "price": calc_stars_price(stars)}
+    return None
 
 
-# ================= СТАРТ И ГЛАВНОЕ МЕНЮ =================
-@dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
-    user_id = message.from_user.id
-
-    if user_id not in users_tickets:
-        users_tickets[user_id] = 1  # 1 стартовый билет
-
-    # Проверка реферальной ссылки (/start ref_123456)
-    args = message.text.split()
-    if len(args) > 1 and args[1].startswith("ref_"):
-        try:
-            ref_id = int(args[1].replace("ref_", ""))
-            if ref_id != user_id and user_id not in referred_by:
-                referred_by[user_id] = ref_id
-                users_tickets[ref_id] = users_tickets.get(ref_id, 1) + 1
-                try:
-                    await bot.send_message(
-                        ref_id,
-                        "🎟 По вашей ссылке перешёл друг! Вам начислен <b>+1 билет</b> на розыгрыш.",
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
-        except ValueError:
-            pass
-
-    text = (
-        "🐆 <b>Добро пожаловать в Барс Shop!</b>\n\n"
-        "• Telegram Stars и Premium без регистрации и паспорта\n"
-        "• Оплата по СБП — зачисление за 1–2 минуты\n"
-        "• Розыгрыш среди участников <b>20 декабря</b>\n\n"
-        "Выберите нужный раздел ниже:"
-    )
-    await message.answer(text, reply_markup=main_menu_kb(), parse_mode="HTML")
+def clear_states(user_id: int):
+    pending_recipient.pop(user_id, None)
+    pending_custom_stars.discard(user_id)
+    pending_review.discard(user_id)
 
 
-@dp.callback_query(F.data == "back_to_menu")
-async def back_to_menu(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    text = (
-        "🐆 <b>Главное меню — Барс Shop</b>\n\n"
-        "Выберите нужный раздел:"
-    )
-    await callback.message.edit_text(text, reply_markup=main_menu_kb(), parse_mode="HTML")
-    await callback.answer()
+# === БАЗА ДАННЫХ (SQLite) ===
+def init_db():
+    conn = sqlite3.connect("shop.db")
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            referrer_id INTEGER,
+            joined_giveaway INTEGER DEFAULT 0,
+            tickets INTEGER DEFAULT 0
+        )
+    """)
+    cols = [row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()]
+    if "referrer_id" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN referrer_id INTEGER")
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS orders (
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            buyer_username TEXT,
+            item_title TEXT,
+            price INTEGER,
+            recipient TEXT,
+            status TEXT DEFAULT 'pending'
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS reviews (
+            review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            amount TEXT,
+            text TEXT
+        )
+    """)
+    count = c.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
+    if count == 0:
+        c.executemany(
+            "INSERT INTO reviews (amount, text) VALUES (?, ?)",
+            STARTER_REVIEWS,
+        )
+    conn.commit()
+    conn.close()
 
 
-# ================= ПОКУПКА ЗВЁЗД И PREMIUM =================
-@dp.callback_query(F.data == "buy_stars")
-async def show_stars(callback: CallbackQuery):
-    buttons = [
-        [InlineKeyboardButton(text=f"{name} — {price}", callback_data=f"order_stars_{key}")]
-        for key, (name, price) in STARS_PRICES.items()
-    ]
-    buttons.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_to_menu")])
-    await callback.message.edit_text(
-        "⭐ <b>Выберите количество звёзд:</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        parse_mode="HTML"
-    )
-    await callback.answer()
+def db_execute(query, params=(), fetchone=False, fetchall=False):
+    conn = sqlite3.connect("shop.db")
+    c = conn.cursor()
+    c.execute(query, params)
+    res = None
+    if fetchone:
+        res = c.fetchone()
+    elif fetchall:
+        res = c.fetchall()
+    conn.commit()
+    last_id = c.lastrowid
+    conn.close()
+    return res if (fetchone or fetchall) else last_id
 
 
-@dp.callback_query(F.data == "buy_premium")
-async def show_premium(callback: CallbackQuery):
-    buttons = [
-        [InlineKeyboardButton(text=f"👑 {name} — {price}", callback_data=f"order_prem_{key}")]
-        for key, (name, price) in PREMIUM_PRICES.items()
-    ]
-    buttons.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_to_menu")])
-    await callback.message.edit_text(
-        "👑 <b>Выберите срок Telegram Premium:</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        parse_mode="HTML"
-    )
-    await callback.answer()
+def get_admin_id():
+    if ENV_ADMIN_ID.isdigit():
+        return int(ENV_ADMIN_ID)
+    row = db_execute("SELECT value FROM settings WHERE key = 'admin_id'", fetchone=True)
+    return int(row[0]) if row else None
 
 
-@dp.callback_query(F.data.startswith("order_"))
-async def start_order(callback: CallbackQuery, state: FSMContext):
-    parts = callback.data.split("_")
-    category, key = parts[1], parts[2]
+def register_user(user, referrer_id=None):
+    existing = db_execute("SELECT user_id, referrer_id FROM users WHERE user_id = ?", (user.id,), fetchone=True)
+    uname = f"@{user.username}" if user.username else f"id{user.id}"
+    valid_ref = referrer_id if (referrer_id and referrer_id != user.id) else None
 
-    if category == "stars":
-        item_name, item_price = STARS_PRICES[key]
+    if not existing:
+        db_execute(
+            "INSERT INTO users (user_id, username, referrer_id, joined_giveaway, tickets) VALUES (?, ?, ?, 0, 0)",
+            (user.id, uname, valid_ref),
+        )
     else:
-        item_name, item_price = PREMIUM_PRICES[key]
-
-    await state.update_data(item_name=item_name, item_price=item_price)
-    await state.set_state(OrderState.waiting_for_username)
-
-    await callback.message.edit_text(
-        f"🛒 Вы выбрали: <b>{item_name}</b> за <b>{item_price}</b>\n\n"
-        "Введите <b>@username</b> получателя (например, <code>@durov</code>):",
-        reply_markup=back_kb(),
-        parse_mode="HTML"
-    )
-    await callback.answer()
+        db_execute("UPDATE users SET username = ? WHERE user_id = ?", (uname, user.id))
 
 
-@dp.message(OrderState.waiting_for_username)
-async def process_username(message: Message, state: FSMContext):
-    target_username = message.text.strip()
-    if not target_username.startswith("@"):
-        target_username = "@" + target_username
+def main_menu_kb():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row("⭐ Купить звёзды", "💎 ТГ Премиум")
+    kb.row("🎉 Розыгрыш 250 ⭐", "💬 Отзывы")
+    kb.row("ℹ️ Как это работает")
+    return kb
 
-    data = await state.get_data()
-    item_name = data["item_name"]
-    item_price = data["item_price"]
-    await state.update_data(target_username=target_username)
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Я оплатил", callback_data="confirm_paid")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data="back_to_menu")]
-    ])
-
-    await message.answer(
-        f"📦 <b>Ваш заказ:</b> {item_name}\n"
-        f"👤 <b>Получатель:</b> {target_username}\n"
-        f"💰 <b>К оплате:</b> {item_price}\n\n"
-        f"{PAYMENT_INFO}\n\n"
-        "После перевода нажмите кнопку <b>«✅ Я оплатил»</b>.",
+def send_stars_menu(chat_id):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for p in STARS_PACKAGES:
+        kb.add(types.InlineKeyboardButton(p["label"], callback_data=f"buy:{p['id']}"))
+    kb.add(types.InlineKeyboardButton("✏️ Ввести своё количество (от 50 ⭐)", callback_data="custom_stars"))
+    bot.send_message(
+        chat_id,
+        "⭐ <b>Выберите пакет Telegram Stars или введите нужное число сами:</b>\n"
+        f"Чем больше звёзд, тем выгоднее цена за 1 ⭐. За каждый оплаченный заказ вы автоматически получаете <b>+{TICKETS_PER_ORDER} билет</b> в розыгрыш 250 ⭐!",
         reply_markup=kb,
-        parse_mode="HTML"
     )
 
 
-@dp.callback_query(F.data == "confirm_paid")
-async def confirm_paid(callback: CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    if not data:
-        await callback.answer("Заказ устарел, начните заново.", show_alert=True)
-        return
-
-    user = callback.from_user
-    admin_text = (
-        "🔔 <b>НОВЫЙ ЗАКАЗ (нажато «Я оплатил»)!</b>\n\n"
-        f"👤 Покупатель: {user.full_name} (@{user.username or 'без ника'}, ID: <code>{user.id}</code>)\n"
-        f"📦 Товар: <b>{data['item_name']}</b>\n"
-        f"💰 Сумма: <b>{data['item_price']}</b>\n"
-        f"🎯 Куда отправить: <b>{data['target_username']}</b>"
-    )
-    try:
-        await bot.send_message(ADMIN_ID, admin_text, parse_mode="HTML")
-    except Exception:
-        pass
-
-    await state.clear()
-    await callback.message.edit_text(
-        "✅ <b>Заявка принята!</b>\n\n"
-        "Проверяем оплату. Обычно зачисление занимает 1–5 минут.\n"
-        f"Если есть вопросы — пишите в поддержку: {SUPPORT_USERNAME}",
-        reply_markup=back_kb(),
-        parse_mode="HTML"
-    )
-    await callback.answer()
-
-
-# ================= РОЗЫГРЫШ =================
-@dp.callback_query(F.data == "raffle")
-async def show_raffle(callback: CallbackQuery):
-    user_id = callback.from_user.id
-    tickets = users_tickets.get(user_id, 1)
-    bot_info = await bot.get_me()
-    ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
-
-    text = (
-        "🎟 <b>Розыгрыш билетов — 20 декабря!</b>\n\n"
-        f"Ваших билетов: <b>{tickets}</b>\n\n"
-        "Приглашайте друзей по своей ссылке — за каждого друга вы получите <b>+1 билет</b>.\n\n"
-        f"🔗 Ваша ссылка:\n<code>{ref_link}</code>"
-    )
-    await callback.message.edit_text(text, reply_markup=back_kb(), parse_mode="HTML")
-    await callback.answer()
-
-
-# ================= ОТЗЫВЫ =================
-@dp.callback_query(F.data == "show_reviews")
-async def show_reviews(callback: CallbackQuery):
-    text = "⭐ <b>Отзывы:</b>\n\n"
-    for r in REVIEWS[-10:]:
-        text += f"🛒 <b>{r['amount']}</b>\n💬 {r['text']}\n\n"
-    await callback.message.edit_text(text, reply_markup=reviews_kb(), parse_mode="HTML")
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "add_review")
-async def start_add_review(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(ReviewState.waiting_for_text)
-    await callback.message.edit_text(
-        "✍️ Напишите ваш отзыв одним сообщением (можно указать, сколько звёзд брали):",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_review")]
-        ])
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "cancel_review")
-async def cancel_review(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await show_reviews(callback)
-
-
-@dp.message(ReviewState.waiting_for_text)
-async def save_review(message: Message, state: FSMContext):
-    REVIEWS.append({
-        "amount": "Покупка звёзд",
-        "text": message.text.strip()
-    })
-    await state.clear()
-    await message.answer(
-        "✅ Спасибо! Ваш отзыв опубликован.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Посмотреть отзывы", callback_data="show_reviews")],
-            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back_to_menu")]
-        ])
-    )
-
-
-async def main():
-    logging.basicConfig(level=logging.INFO)
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+def send_premium_menu(chat_id):
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for p in PREMIUM_PACKAGES:
+        kb.add(types.InlineKeyboardButton(p["label"], callback_data=f"buy:{p['id']}"))
+    bot.send_message(
+        chat_id,
+        "💎 <b>Telegram
