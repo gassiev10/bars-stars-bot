@@ -1,4 +1,5 @@
 import os
+import math
 import random
 import sqlite3
 import logging
@@ -38,6 +39,8 @@ PREMIUM_PACKAGES = [
     {"id": "p12", "months": 12, "price": 2890, "label": "💎 ТГ Премиум 12 мес. — 2 890 ₽ (241 ₽/мес)"},
 ]
 
+EXACT_STARS_PRICES = {p["stars"]: p["price"] for p in STARS_PACKAGES}
+
 ALL_ITEMS = {
     p["id"]: {"type": "stars", "title": f"{p['stars']} ⭐", "price": p["price"]}
     for p in STARS_PACKAGES
@@ -47,7 +50,44 @@ ALL_ITEMS.update({
     for p in PREMIUM_PACKAGES
 })
 
+MIN_CUSTOM_STARS = 50
+MAX_CUSTOM_STARS = 100000
+
 pending_recipient = {}
+pending_custom_stars = set()
+
+
+def calc_stars_price(stars: int) -> int:
+    if stars in EXACT_STARS_PRICES:
+        return EXACT_STARS_PRICES[stars]
+    if stars < 100:
+        return min(169, max(89, math.ceil(stars * 1.75)))
+    if stars < 250:
+        return min(419, math.ceil(stars * 1.69))
+    if stars < 500:
+        return min(825, math.ceil(stars * 1.67))
+    if stars < 1000:
+        return min(1620, math.ceil(stars * 1.65))
+    if stars < 2500:
+        return min(3990, math.ceil(stars * 1.62))
+    return math.ceil(stars * 1.60)
+
+
+def get_item_info(item_id: str):
+    if item_id in ALL_ITEMS:
+        return ALL_ITEMS[item_id]
+    if item_id.startswith("custom_"):
+        raw = item_id.replace("custom_", "", 1)
+        if raw.isdigit():
+            stars = int(raw)
+            if MIN_CUSTOM_STARS <= stars <= MAX_CUSTOM_STARS:
+                return {"type": "stars", "title": f"{stars} ⭐", "price": calc_stars_price(stars)}
+    return None
+
+
+def clear_states(user_id: int):
+    pending_recipient.pop(user_id, None)
+    pending_custom_stars.discard(user_id)
 
 
 # === БАЗА ДАННЫХ (SQLite) ===
@@ -127,6 +167,7 @@ def main_menu_kb():
 # === КОМАНДЫ ===
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    clear_states(message.from_user.id)
     register_user(message.from_user)
 
     text = (
@@ -143,6 +184,7 @@ def cmd_start(message):
 
 @bot.message_handler(commands=["setadmin"])
 def cmd_setadmin(message):
+    clear_states(message.from_user.id)
     current = get_admin_id()
     if current and current != message.from_user.id:
         bot.reply_to(message, "⛔ Администратор уже назначен.")
@@ -161,6 +203,7 @@ def cmd_setadmin(message):
 
 @bot.message_handler(commands=["stats"])
 def cmd_stats(message):
+    clear_states(message.from_user.id)
     if message.from_user.id != get_admin_id():
         return
     total_users = db_execute("SELECT COUNT(*) FROM users", fetchone=True)[0]
@@ -184,6 +227,7 @@ def cmd_stats(message):
 
 @bot.message_handler(commands=["draw"])
 def cmd_draw(message):
+    clear_states(message.from_user.id)
     if message.from_user.id != get_admin_id():
         return
     rows = db_execute("SELECT user_id, username, tickets FROM users WHERE tickets > 0", fetchall=True)
@@ -217,6 +261,7 @@ def cmd_draw(message):
 
 @bot.message_handler(commands=["reset_giveaway"])
 def cmd_reset_giveaway(message):
+    clear_states(message.from_user.id)
     if message.from_user.id != get_admin_id():
         return
     db_execute("UPDATE users SET tickets = 0, joined_giveaway = 0")
@@ -226,20 +271,23 @@ def cmd_reset_giveaway(message):
 # === МЕНЮ ПОКУПОК ===
 @bot.message_handler(func=lambda m: m.text == "⭐ Купить звёзды")
 def show_stars(message):
+    clear_states(message.from_user.id)
     register_user(message.from_user)
     kb = types.InlineKeyboardMarkup(row_width=1)
     for p in STARS_PACKAGES:
         kb.add(types.InlineKeyboardButton(p["label"], callback_data=f"buy:{p['id']}"))
+    kb.add(types.InlineKeyboardButton("✏️ Ввести своё количество (от 50 ⭐)", callback_data="custom_stars"))
     bot.send_message(
         message.chat.id,
-        "⭐ <b>Выберите пакет Telegram Stars:</b>\n"
-        "Чем больше пакет, тем выгоднее цена за 1 ⭐. За любой заказ вы получите <b>+3 билета</b> в розыгрыш 250 ⭐!",
+        "⭐ <b>Выберите пакет Telegram Stars или введите нужное число сами:</b>\n"
+        "Чем больше звёзд, тем выгоднее цена за 1 ⭐. За любой заказ вы получите <b>+3 билета</b> в розыгрыш 250 ⭐!",
         reply_markup=kb,
     )
 
 
 @bot.message_handler(func=lambda m: m.text == "💎 ТГ Премиум")
 def show_premium(message):
+    clear_states(message.from_user.id)
     register_user(message.from_user)
     kb = types.InlineKeyboardMarkup(row_width=1)
     for p in PREMIUM_PACKAGES:
@@ -257,10 +305,11 @@ def show_premium(message):
 
 @bot.message_handler(func=lambda m: m.text == "ℹ️ Как это работает")
 def show_help(message):
+    clear_states(message.from_user.id)
     bot.send_message(
         message.chat.id,
         "ℹ️ <b>Как проходит покупка:</b>\n\n"
-        "1️⃣ Вы выбираете пакет звёзд или ТГ Премиум.\n"
+        "1️⃣ Вы выбираете пакет звёзд (или вводите своё количество от 50 ⭐) либо ТГ Премиум.\n"
         "2️⃣ Указываете, кому отправить — себе или другу по <code>@username</code>.\n"
         "3️⃣ Переводите сумму по СБП и нажимаете <b>«✅ Я оплатил»</b>.\n"
         "4️⃣ В течение 1–10 минут заказ официально зачисляется на аккаунт Telegram.\n\n"
@@ -270,6 +319,7 @@ def show_help(message):
 
 @bot.message_handler(func=lambda m: m.text == "🎉 Розыгрыш 250 ⭐")
 def show_giveaway(message):
+    clear_states(message.from_user.id)
     register_user(message.from_user)
     row = db_execute(
         "SELECT joined_giveaway, tickets FROM users WHERE user_id = ?",
@@ -338,11 +388,63 @@ def cb_gw_join(call):
     )
 
 
+# === ВВОД СВОЕГО КОЛИЧЕСТВА ЗВЁЗД ===
+@bot.callback_query_handler(func=lambda c: c.data == "custom_stars")
+def cb_custom_stars(call):
+    clear_states(call.from_user.id)
+    pending_custom_stars.add(call.from_user.id)
+    max_str = f"{MAX_CUSTOM_STARS:,}".replace(",", " ")
+    bot.answer_callback_query(call.id)
+    bot.send_message(
+        call.message.chat.id,
+        f"✍️ Напишите число звёзд, которое хотите купить (от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b>):\n"
+        "Например: <code>75</code>, <code>150</code> или <code>350</code>",
+    )
+
+
+@bot.message_handler(func=lambda m: m.from_user.id in pending_custom_stars)
+def handle_custom_stars_amount(message):
+    raw = (message.text or "").replace(" ", "").strip()
+    max_str = f"{MAX_CUSTOM_STARS:,}".replace(",", " ")
+    if not raw.isdigit():
+        bot.send_message(
+            message.chat.id,
+            f"⚠️ Введите только целое число от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> (например, <code>150</code>):",
+        )
+        return
+
+    stars = int(raw)
+    if stars < MIN_CUSTOM_STARS or stars > MAX_CUSTOM_STARS:
+        bot.send_message(
+            message.chat.id,
+            f"⚠️ Можно купить от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> звёзд. Введите другое число:",
+        )
+        return
+
+    pending_custom_stars.discard(message.from_user.id)
+    item_id = f"custom_{stars}"
+    item = get_item_info(item_id)
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("👤 Купить себе", callback_data=f"for_self:{item_id}"),
+        types.InlineKeyboardButton("🎁 Купить другу (по @username)", callback_data=f"for_friend:{item_id}"),
+    )
+    bot.send_message(
+        message.chat.id,
+        f"🛒 <b>Товар:</b> {item['title']}\n"
+        f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
+        "Кому отправить заказ?",
+        reply_markup=kb,
+    )
+
+
 # === ОФОРМЛЕНИЕ ЗАКАЗА ===
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy:"))
 def cb_buy_item(call):
+    clear_states(call.from_user.id)
     item_id = call.data.split(":")[1]
-    item = ALL_ITEMS.get(item_id)
+    item = get_item_info(item_id)
     if not item:
         return
     kb = types.InlineKeyboardMarkup(row_width=1)
@@ -362,7 +464,10 @@ def cb_buy_item(call):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("for_self:"))
 def cb_for_self(call):
+    clear_states(call.from_user.id)
     item_id = call.data.split(":")[1]
+    if not get_item_info(item_id):
+        return
     if not call.from_user.username:
         bot.answer_callback_query(
             call.id,
@@ -376,7 +481,10 @@ def cb_for_self(call):
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("for_friend:"))
 def cb_for_friend(call):
+    clear_states(call.from_user.id)
     item_id = call.data.split(":")[1]
+    if not get_item_info(item_id):
+        return
     pending_recipient[call.from_user.id] = item_id
     bot.answer_callback_query(call.id)
     bot.send_message(
@@ -387,15 +495,21 @@ def cb_for_friend(call):
 
 @bot.message_handler(func=lambda m: m.from_user.id in pending_recipient)
 def handle_friend_username(message):
+    parts = (message.text or "").strip().split()
+    if not parts:
+        bot.send_message(message.chat.id, "⚠️ Отправьте текстовый <b>@username</b> получателя:")
+        return
     item_id = pending_recipient.pop(message.from_user.id)
-    raw = message.text.strip().split()[0]
+    raw = parts[0]
     if not raw.startswith("@"):
         raw = "@" + raw
     create_order_invoice(message.chat.id, message.from_user, item_id, raw)
 
 
 def create_order_invoice(chat_id, user, item_id, recipient):
-    item = ALL_ITEMS[item_id]
+    item = get_item_info(item_id)
+    if not item:
+        return
     buyer_uname = f"@{user.username}" if user.username else f"id{user.id}"
     order_id = db_execute(
         "INSERT INTO orders (user_id, buyer_username, item_title, price, recipient, status) VALUES (?, ?, ?, ?, ?, 'pending')",
