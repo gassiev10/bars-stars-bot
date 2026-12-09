@@ -53,7 +53,7 @@ ALL_ITEMS.update({
 MIN_CUSTOM_STARS = 50
 MAX_CUSTOM_STARS = 100000
 TICKETS_PER_ORDER = 1
-TICKETS_FOR_REFERRAL_ORDER = 3
+TICKETS_FOR_REFERRAL_ORDER = 2
 
 pending_recipient = {}
 pending_custom_stars = set()
@@ -221,7 +221,7 @@ def cmd_start(message):
         "чем в App Store и Google Play.\n\n"
         "🎉 <b>Сейчас идёт розыгрыш 250 ⭐ среди покупателей!</b>\n"
         f"• За ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>\n"
-        f"• За покупку приглашённого друга — сразу <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> 🔥\n\n"
+        f"• За покупку приглашённого друга — <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> 🔥\n\n"
         "Выберите нужный раздел в меню ниже 👇"
     )
     bot.send_message(message.chat.id, text, reply_markup=main_menu_kb())
@@ -371,7 +371,7 @@ def show_giveaway(message):
         "🥉 3 место — <b>50 ⭐</b>\n\n"
         "🎟 <b>Как получить билеты (только за покупки):</b>\n"
         f"• За каждый ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>.\n"
-        f"• Если по вашей ссылке придёт друг и сделает покупку — вам автоматически начислится сразу <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b>! 🔥\n\n"
+        f"• Если по вашей ссылке придёт друг и сделает покупку — вам автоматически начислится <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b>! 🔥\n\n"
         "🏆 <b>Как определим победителей:</b>\n"
         "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
         f"• Итоги подведём <b>{GIVEAWAY_END_DATE}</b> случайным образом через систему бота.\n"
@@ -599,7 +599,7 @@ def cb_adm_approve(call):
         (TICKETS_PER_ORDER, buyer_id),
     )
 
-    # +3 билета пригласившему, если покупатель пришёл по его ссылке
+    # +2 билета пригласившему, если покупатель пришёл по его ссылке
     ref_row = db_execute("SELECT referrer_id FROM users WHERE user_id = ?", (buyer_id,), fetchone=True)
     if ref_row and ref_row[0]:
         referrer_id = ref_row[0]
