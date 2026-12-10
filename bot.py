@@ -17,10 +17,11 @@ PAYMENT_DETAILS = os.getenv(
 ).strip()
 ENV_ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 GIVEAWAY_END_DATE = os.getenv("GIVEAWAY_END_DATE", "31 декабря в 20:00 МСК").strip()
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@TAM_1264").strip()
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@Gass_Bat").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()
 
 SUPPORT_HANDLE = SUPPORT_USERNAME.lstrip("@")
+SUPPORT_DISPLAY = f"@{SUPPORT_HANDLE}" if SUPPORT_HANDLE else ""
 SUPPORT_URL = f"https://t.me/{SUPPORT_HANDLE}" if SUPPORT_HANDLE else ""
 
 if not BOT_TOKEN:
@@ -29,7 +30,8 @@ if not BOT_TOKEN:
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 BOT_USERNAME = bot.get_me().username
 
-# === ПРАЙС-ЛИСТ (ГАРАНТИРОВАННЫЙ ПЛЮС ДАЖЕ ПРИ РОСТЕ КУРСА +5%) ===
+# === ПРАЙС-ЛИСТ ===
+# Звёзды: гарантированный плюс на каждом пакете + бонусные звёзды от 500 ⭐
 STARS_PACKAGES = [
     {"id": "s50", "stars": 50, "bonus": 0, "price": 85, "label": "⭐ 50 звёзд — 85 ₽ (пробный)"},
     {"id": "s100", "stars": 100, "bonus": 0, "price": 165, "label": "⭐ 100 звёзд — 165 ₽"},
@@ -39,10 +41,11 @@ STARS_PACKAGES = [
     {"id": "s2500", "stars": 2500, "bonus": 50, "price": 4025, "label": "⭐ 2 500 + 50 🎁 звёзд — 4 025 ₽ 💎"},
 ]
 
+# Premium: минимальный плюс (~3%), без работы в убыток
 PREMIUM_PACKAGES = [
-    {"id": "p3", "months": 3, "price": 1290, "label": "💎 ТГ Премиум 3 мес. — 1 290 ₽ (430 ₽/мес)"},
-    {"id": "p6", "months": 6, "price": 1750, "label": "💎 ТГ Премиум 6 мес. — 1 750 ₽ 🔥 (292 ₽/мес)"},
-    {"id": "p12", "months": 12, "price": 3150, "label": "💎 ТГ Премиум 12 мес. — 3 150 ₽ (262 ₽/мес)"},
+    {"id": "p3", "months": 3, "price": 1240, "label": "💎 ТГ Премиум 3 мес. — 1 240 ₽ (413 ₽/мес)"},
+    {"id": "p6", "months": 6, "price": 1650, "label": "💎 ТГ Премиум 6 мес. — 1 650 ₽ 🔥 (275 ₽/мес)"},
+    {"id": "p12", "months": 12, "price": 2990, "label": "💎 ТГ Премиум 12 мес. — 2 990 ₽ (249 ₽/мес)"},
 ]
 
 EXACT_STARS_PRICES = {p["stars"]: p["price"] for p in STARS_PACKAGES}
@@ -300,6 +303,7 @@ def register_user(user, referrer_id=None):
         db_execute("UPDATE users SET username = ? WHERE user_id = ?", (uname, user.id))
 
 
+# === КЛАВИАТУРЫ И ЭКРАНЫ ===
 def main_menu_kb():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row("⭐ Купить звёзды", "💎 ТГ Премиум")
@@ -393,7 +397,49 @@ def build_reviews_page(page: int = 1):
     return "\n".join(lines), kb
 
 
-# === КОМАНДЫ ===
+def create_order_invoice(chat_id, user, item_id, recipient):
+    item = get_item_info(item_id)
+    if not item:
+        return
+    buyer_uname = f"@{user.username}" if user.username else f"id{user.id}"
+    safe_recipient = html.escape(recipient)
+    safe_payment = html.escape(PAYMENT_DETAILS)
+    order_id = db_execute(
+        "INSERT INTO orders (user_id, buyer_username, item_title, price, recipient, status) VALUES (?, ?, ?, ?, ?, 'pending')",
+        (user.id, buyer_uname, item["title"], item["price"], safe_recipient),
+    )
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("✅ Я оплатил", callback_data=f"paid:{order_id}"))
+    if SUPPORT_URL:
+        kb.add(types.InlineKeyboardButton("💬 Вопрос по оплате / Поддержка", url=SUPPORT_URL))
+
+    text = (
+        f"🧾 <b>Заказ №{order_id}</b>\n\n"
+        f"📦 Товар: <b>{item['title']}</b>\n"
+        f"👤 Получатель: <code>{safe_recipient}</code>\n"
+        f"💰 Сумма к переводу: <b>{item['price']} ₽</b>\n\n"
+        f"💳 <b>Реквизиты для оплаты (СБП):</b>\n<code>{safe_payment}</code>\n\n"
+        "⏱ Среднее время выдачи после оплаты — <b>1–5 минут</b>.\n"
+        "После перевода нажмите кнопку <b>«✅ Я оплатил»</b> ниже 👇"
+    )
+    bot.send_message(chat_id, text, reply_markup=kb)
+
+    admin_id = get_admin_id()
+    if admin_id and user.id != admin_id:
+        try:
+            bot.send_message(
+                admin_id,
+                f"👀 <b>Создана заявка №{order_id} (ждём оплату)</b>\n"
+                f"👤 Клиент: {buyer_uname} | 🎯 Получатель: <code>{safe_recipient}</code>\n"
+                f"📦 Товар: <b>{item['title']}</b> — <b>{item['price']} ₽</b>",
+                disable_notification=True,
+            )
+        except Exception:
+            pass
+
+
+# === 1. КОМАНДЫ (ВСЕГДА ПРИОРИТЕТНЕЕ ВВОДА ТЕКСТА) ===
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     clear_states(message.from_user.id)
@@ -405,6 +451,7 @@ def cmd_start(message):
             ref_id = int(raw)
 
     register_user(message.from_user, ref_id)
+    safe_support = html.escape(SUPPORT_DISPLAY)
 
     text = (
         "🐆 <b>Добро пожаловать в Bars Stars Shop!</b>\n\n"
@@ -415,7 +462,7 @@ def cmd_start(message):
         "• Среднее время выдачи — <b>1–5 минут</b>\n"
         "• Можно проверить работу с пробного пакета <b>50 ⭐ за 85 ₽</b>\n"
         "• От 500 ⭐ начисляем <b>бонусные звёзды в подарок</b> 🎁\n"
-        f"• Живая поддержка всегда на связи: {SUPPORT_USERNAME}\n\n"
+        f"• Живая поддержка всегда на связи: {safe_support}\n\n"
         "🎉 <b>Розыгрыш 250 ⭐ среди покупателей!</b>\n"
         f"• За ваш заказ — <b>+{TICKETS_PER_ORDER} билет</b> | За заказ друга — <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> 🔥\n\n"
         "Выберите нужный раздел в меню ниже 👇"
@@ -547,7 +594,7 @@ def cmd_reset_giveaway(message):
     bot.send_message(message.chat.id, "♻️ Все билеты розыгрыша обнулены. Можно запускать новый этап!")
 
 
-# === МЕНЮ ПОКУПОК, ПОДДЕРЖКИ И ОТЗЫВОВ ===
+# === 2. КНОПКИ ГЛАВНОГО МЕНЮ (ПРИОРИТЕТНЕЕ СОСТОЯНИЙ ВВОДА) ===
 @bot.message_handler(func=lambda m: m.text == "⭐ Купить звёзды")
 def show_stars(message):
     clear_states(message.from_user.id)
@@ -566,6 +613,7 @@ def show_premium(message):
 def show_support(message):
     clear_states(message.from_user.id)
     register_user(message.from_user)
+    safe_support = html.escape(SUPPORT_DISPLAY)
     bot.send_message(
         message.chat.id,
         "🛡 <b>Поддержка и гарантии Bars Stars Shop</b>\n\n"
@@ -573,7 +621,7 @@ def show_support(message):
         "• <b>Без доступа к аккаунту:</b> пароль или код не нужны — только ваш <code>@username</code>.\n"
         "• <b>Подтверждение чеком:</b> после оплаты по СБП можно прикрепить скриншот чека прямо в бота.\n"
         "• <b>Проверка без риска:</b> если покупаете впервые, начните с минимального пакета <b>50 ⭐ за 85 ₽</b>.\n\n"
-        f"💬 Есть вопрос перед оплатой? Напишите напрямую администратору: <b>{SUPPORT_USERNAME}</b>",
+        f"💬 Есть вопрос перед оплатой? Напишите напрямую администратору: <b>{safe_support}</b>",
         reply_markup=support_kb(),
     )
 
@@ -586,6 +634,66 @@ def show_reviews_menu(message):
     bot.send_message(message.chat.id, text, reply_markup=kb)
 
 
+@bot.message_handler(func=lambda m: m.text == "ℹ️ Как это работает")
+def show_help(message):
+    clear_states(message.from_user.id)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(types.InlineKeyboardButton("⭐ Выбрать звёзды", callback_data="open_stars"))
+    if SUPPORT_URL:
+        kb.add(types.InlineKeyboardButton("💬 Задать вопрос поддержке", url=SUPPORT_URL))
+    bot.send_message(
+        message.chat.id,
+        "ℹ️ <b>Как проходит покупка:</b>\n\n"
+        "1️⃣ Выбираете пакет звёзд (или вводите своё число от 50 ⭐) либо ТГ Премиум.\n"
+        "2️⃣ Указываете, кому отправить — себе или другу по <code>@username</code>.\n"
+        "3️⃣ Переводите сумму по СБП, нажимаете <b>«✅ Я оплатил»</b> (можно прикрепить скриншот чека).\n"
+        "4️⃣ В течение <b>1–5 минут</b> заказ официально зачисляется на аккаунт через Fragment.\n\n"
+        f"🎟 За каждый оплаченный заказ вы получаете <b>+{TICKETS_PER_ORDER} билет</b>, "
+        f"а за покупку приглашённого друга — <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> в розыгрыш 250 ⭐!\n"
+        "🔒 Пароль и доступ к вашему аккаунту не требуются — нужен только ваш <code>@username</code>.",
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "🎉 Розыгрыш 250 ⭐")
+def show_giveaway(message):
+    clear_states(message.from_user.id)
+    register_user(message.from_user)
+    row = db_execute(
+        "SELECT tickets FROM users WHERE user_id = ?",
+        (message.from_user.id,),
+        fetchone=True,
+    )
+    tickets = row[0] if row else 0
+    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{message.from_user.id}"
+    safe_end_date = html.escape(GIVEAWAY_END_DATE)
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("⭐ Купить звёзды и получить билет", callback_data="open_stars"),
+        types.InlineKeyboardButton("💎 Купить ТГ Премиум и получить билет", callback_data="open_premium"),
+    )
+
+    text = (
+        "🎉 <b>РОЗЫГРЫШ 250 TELEGRAM STARS от Bars Stars Shop 🐆</b>\n\n"
+        "Разыгрываем 250 звёзд среди 3 победителей:\n"
+        "🥇 1 место — <b>150 ⭐</b>\n"
+        "🥈 2 место — <b>50 ⭐</b>\n"
+        "🥉 3 место — <b>50 ⭐</b>\n\n"
+        "🎟 <b>Как получить билеты (только за покупки):</b>\n"
+        f"• За каждый ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>.\n"
+        f"• Если по вашей ссылке придёт друг и сделает покупку — вам автоматически начислится <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b>! 🔥\n\n"
+        "🏆 <b>Как определим победителей:</b>\n"
+        "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
+        f"• Итоги подведём <b>{safe_end_date}</b> случайным образом через систему бота.\n"
+        "• Призы отправим сразу на ваш <code>@username</code> в Telegram.\n\n"
+        f"📊 Ваши билеты: <b>{tickets}</b>\n\n"
+        f"🔗 <b>Ваша ссылка для друзей:</b>\n<code>{ref_link}</code>"
+    )
+    bot.send_message(message.chat.id, text, reply_markup=kb)
+
+
+# === 3. INLINE-КНОПКИ (ОТЗЫВЫ, КАТАЛОГ, ОФОРМЛЕНИЕ, АДМИНКА) ===
 @bot.callback_query_handler(func=lambda c: c.data == "rev_noop")
 def cb_rev_noop(call):
     bot.answer_callback_query(call.id)
@@ -635,108 +743,6 @@ def cb_cancel_review(call):
         pass
 
 
-@bot.message_handler(func=lambda m: m.from_user.id in pending_review)
-def handle_new_review(message):
-    review_text = (message.text or "").strip()
-    if not review_text:
-        bot.send_message(message.chat.id, "⚠️ Напишите отзыв текстом:")
-        return
-
-    pending_review.discard(message.from_user.id)
-    last_order = db_execute(
-        "SELECT item_title FROM orders WHERE user_id = ? AND status IN ('paid', 'done') ORDER BY order_id DESC LIMIT 1",
-        (message.from_user.id,),
-        fetchone=True,
-    )
-    if last_order:
-        title = last_order[0]
-        amount_label = title if "Premium" in title else f"Telegram Stars — {title}"
-    else:
-        amount_label = "Telegram Stars — 50 ⭐"
-
-    safe_text = html.escape(review_text)
-    db_execute(
-        "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
-        (amount_label, safe_text, ""),
-    )
-
-    admin_id = get_admin_id()
-    if admin_id:
-        buyer_uname = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
-        try:
-            bot.send_message(
-                admin_id,
-                "💬 <b>Новый отзыв в боте!</b>\n\n"
-                f"👤 От: {buyer_uname}\n"
-                f"📦 Товар: <b>{amount_label}</b>\n"
-                f"📝 Текст: {safe_text}",
-            )
-        except Exception:
-            pass
-
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("⭐ Посмотреть отзывы", callback_data="show_reviews"))
-    bot.send_message(message.chat.id, "✅ Спасибо! Ваш отзыв опубликован.", reply_markup=kb)
-
-
-@bot.message_handler(func=lambda m: m.text == "ℹ️ Как это работает")
-def show_help(message):
-    clear_states(message.from_user.id)
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("⭐ Выбрать звёзды", callback_data="open_stars"))
-    if SUPPORT_URL:
-        kb.add(types.InlineKeyboardButton("💬 Задать вопрос поддержке", url=SUPPORT_URL))
-    bot.send_message(
-        message.chat.id,
-        "ℹ️ <b>Как проходит покупка:</b>\n\n"
-        "1️⃣ Выбираете пакет звёзд (или вводите своё число от 50 ⭐) либо ТГ Премиум.\n"
-        "2️⃣ Указываете, кому отправить — себе или другу по <code>@username</code>.\n"
-        "3️⃣ Переводите сумму по СБП, нажимаете <b>«✅ Я оплатил»</b> (можно прикрепить скриншот чека).\n"
-        "4️⃣ В течение <b>1–5 минут</b> заказ официально зачисляется на аккаунт через Fragment.\n\n"
-        f"🎟 За каждый оплаченный заказ вы получаете <b>+{TICKETS_PER_ORDER} билет</b>, "
-        f"а за покупку приглашённого друга — <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b> в розыгрыш 250 ⭐!\n"
-        "🔒 Пароль и доступ к вашему аккаунту не требуются — нужен только ваш <code>@username</code>.",
-        reply_markup=kb,
-    )
-
-
-@bot.message_handler(func=lambda m: m.text == "🎉 Розыгрыш 250 ⭐")
-def show_giveaway(message):
-    clear_states(message.from_user.id)
-    register_user(message.from_user)
-    row = db_execute(
-        "SELECT tickets FROM users WHERE user_id = ?",
-        (message.from_user.id,),
-        fetchone=True,
-    )
-    tickets = row[0] if row else 0
-    ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{message.from_user.id}"
-
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(
-        types.InlineKeyboardButton("⭐ Купить звёзды и получить билет", callback_data="open_stars"),
-        types.InlineKeyboardButton("💎 Купить ТГ Премиум и получить билет", callback_data="open_premium"),
-    )
-
-    text = (
-        "🎉 <b>РОЗЫГРЫШ 250 TELEGRAM STARS от Bars Stars Shop 🐆</b>\n\n"
-        "Разыгрываем 250 звёзд среди 3 победителей:\n"
-        "🥇 1 место — <b>150 ⭐</b>\n"
-        "🥈 2 место — <b>50 ⭐</b>\n"
-        "🥉 3 место — <b>50 ⭐</b>\n\n"
-        "🎟 <b>Как получить билеты (только за покупки):</b>\n"
-        f"• За каждый ваш оплаченный заказ — <b>+{TICKETS_PER_ORDER} билет</b>.\n"
-        f"• Если по вашей ссылке придёт друг и сделает покупку — вам автоматически начислится <b>+{TICKETS_FOR_REFERRAL_ORDER} билета</b>! 🔥\n\n"
-        "🏆 <b>Как определим победителей:</b>\n"
-        "• Чем больше у вас билетов, тем выше шанс выиграть.\n"
-        f"• Итоги подведём <b>{GIVEAWAY_END_DATE}</b> случайным образом через систему бота.\n"
-        "• Призы отправим сразу на ваш <code>@username</code> в Telegram.\n\n"
-        f"📊 Ваши билеты: <b>{tickets}</b>\n\n"
-        f"🔗 <b>Ваша ссылка для друзей:</b>\n<code>{ref_link}</code>"
-    )
-    bot.send_message(message.chat.id, text, reply_markup=kb)
-
-
 @bot.callback_query_handler(func=lambda c: c.data == "open_stars")
 def cb_open_stars(call):
     clear_states(call.from_user.id)
@@ -751,7 +757,6 @@ def cb_open_premium(call):
     send_premium_menu(call.message.chat.id)
 
 
-# === ВВОД СВОЕГО КОЛИЧЕСТВА ЗВЁЗД ===
 @bot.callback_query_handler(func=lambda c: c.data == "custom_stars")
 def cb_custom_stars(call):
     clear_states(call.from_user.id)
@@ -765,44 +770,6 @@ def cb_custom_stars(call):
     )
 
 
-@bot.message_handler(func=lambda m: m.from_user.id in pending_custom_stars)
-def handle_custom_stars_amount(message):
-    raw = (message.text or "").replace(" ", "").strip()
-    max_str = f"{MAX_CUSTOM_STARS:,}".replace(",", " ")
-    if not raw.isdigit():
-        bot.send_message(
-            message.chat.id,
-            f"⚠️ Введите только целое число от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> (например, <code>150</code>):",
-        )
-        return
-
-    stars = int(raw)
-    if stars < MIN_CUSTOM_STARS or stars > MAX_CUSTOM_STARS:
-        bot.send_message(
-            message.chat.id,
-            f"⚠️ Можно купить от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> звёзд. Введите другое число:",
-        )
-        return
-
-    pending_custom_stars.discard(message.from_user.id)
-    item_id = f"custom_{stars}"
-    item = get_item_info(item_id)
-
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(
-        types.InlineKeyboardButton("👤 Купить себе", callback_data=f"for_self:{item_id}"),
-        types.InlineKeyboardButton("🎁 Купить другу (по @username)", callback_data=f"for_friend:{item_id}"),
-    )
-    bot.send_message(
-        message.chat.id,
-        f"🛒 <b>Товар:</b> {item['title']}\n"
-        f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
-        "Кому отправить заказ?",
-        reply_markup=kb,
-    )
-
-
-# === ОФОРМЛЕНИЕ ЗАКАЗА ===
 @bot.callback_query_handler(func=lambda c: c.data.startswith("buy:"))
 def cb_buy_item(call):
     clear_states(call.from_user.id)
@@ -815,23 +782,15 @@ def cb_buy_item(call):
         types.InlineKeyboardButton("👤 Купить себе", callback_data=f"for_self:{item_id}"),
         types.InlineKeyboardButton("🎁 Купить другу (по @username)", callback_data=f"for_friend:{item_id}"),
     )
+    msg_text = (
+        f"🛒 <b>Товар:</b> {item['title']}\n"
+        f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
+        "Кому отправить заказ?"
+    )
     try:
-        bot.edit_message_text(
-            f"🛒 <b>Товар:</b> {item['title']}\n"
-            f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
-            "Кому отправить заказ?",
-            call.message.chat.id,
-            call.message.message_id,
-            reply_markup=kb,
-        )
+        bot.edit_message_text(msg_text, call.message.chat.id, call.message.message_id, reply_markup=kb)
     except Exception:
-        bot.send_message(
-            call.message.chat.id,
-            f"🛒 <b>Товар:</b> {item['title']}\n"
-            f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
-            "Кому отправить заказ?",
-            reply_markup=kb,
-        )
+        bot.send_message(call.message.chat.id, msg_text, reply_markup=kb)
     bot.answer_callback_query(call.id)
 
 
@@ -877,60 +836,6 @@ def cb_for_friend(call):
         call.message.chat.id,
         "✍️ Отправьте в чат <b>@username</b> получателя (например, <code>@durov</code>):",
     )
-
-
-@bot.message_handler(func=lambda m: m.from_user.id in pending_recipient)
-def handle_friend_username(message):
-    parts = (message.text or "").strip().split()
-    if not parts:
-        bot.send_message(message.chat.id, "⚠️ Отправьте текстовый <b>@username</b> получателя:")
-        return
-    item_id = pending_recipient.pop(message.from_user.id)
-    raw = parts[0]
-    if not raw.startswith("@"):
-        raw = "@" + raw
-    create_order_invoice(message.chat.id, message.from_user, item_id, raw)
-
-
-def create_order_invoice(chat_id, user, item_id, recipient):
-    item = get_item_info(item_id)
-    if not item:
-        return
-    buyer_uname = f"@{user.username}" if user.username else f"id{user.id}"
-    safe_recipient = html.escape(recipient)
-    order_id = db_execute(
-        "INSERT INTO orders (user_id, buyer_username, item_title, price, recipient, status) VALUES (?, ?, ?, ?, ?, 'pending')",
-        (user.id, buyer_uname, item["title"], item["price"], safe_recipient),
-    )
-
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(types.InlineKeyboardButton("✅ Я оплатил", callback_data=f"paid:{order_id}"))
-    if SUPPORT_URL:
-        kb.add(types.InlineKeyboardButton("💬 Вопрос по оплате / Поддержка", url=SUPPORT_URL))
-
-    text = (
-        f"🧾 <b>Заказ №{order_id}</b>\n\n"
-        f"📦 Товар: <b>{item['title']}</b>\n"
-        f"👤 Получатель: <code>{safe_recipient}</code>\n"
-        f"💰 Сумма к переводу: <b>{item['price']} ₽</b>\n\n"
-        f"💳 <b>Реквизиты для оплаты (СБП):</b>\n<code>{PAYMENT_DETAILS}</code>\n\n"
-        "⏱ Среднее время выдачи после оплаты — <b>1–5 минут</b>.\n"
-        "После перевода нажмите кнопку <b>«✅ Я оплатил»</b> ниже 👇"
-    )
-    bot.send_message(chat_id, text, reply_markup=kb)
-
-    admin_id = get_admin_id()
-    if admin_id and user.id != admin_id:
-        try:
-            bot.send_message(
-                admin_id,
-                f"👀 <b>Создана заявка №{order_id} (ждём оплату)</b>\n"
-                f"👤 Клиент: {buyer_uname} | 🎯 Получатель: <code>{safe_recipient}</code>\n"
-                f"📦 Товар: <b>{item['title']}</b> — <b>{item['price']} ₽</b>",
-                disable_notification=True,
-            )
-        except Exception:
-            pass
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("paid:"))
@@ -984,31 +889,6 @@ def cb_user_paid(call):
     bot.answer_callback_query(call.id, "Заявка отправлена администратору!")
 
 
-@bot.message_handler(
-    content_types=["photo", "document"],
-    func=lambda m: m.from_user.id in pending_receipt,
-)
-def handle_payment_receipt(message):
-    order_id = pending_receipt.pop(message.from_user.id, None)
-    if not order_id:
-        return
-    admin_id = get_admin_id()
-    buyer_uname = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
-    if admin_id:
-        try:
-            caption = f"📎 <b>Чек по заказу №{order_id}</b> от {buyer_uname}"
-            if message.photo:
-                bot.send_photo(admin_id, message.photo[-1].file_id, caption=caption)
-            elif message.document:
-                bot.send_document(admin_id, message.document.file_id, caption=caption)
-        except Exception:
-            pass
-    bot.send_message(
-        message.chat.id,
-        f"✅ Чек по заказу <b>№{order_id}</b> получен и передан администратору. Ожидайте выдачи!",
-    )
-
-
 @bot.callback_query_handler(func=lambda c: c.data.startswith("adm_approve:"))
 def cb_adm_approve(call):
     if call.from_user.id != get_admin_id():
@@ -1048,7 +928,10 @@ def cb_adm_approve(call):
 
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🚀 Заказ отправлен через Fragment", callback_data=f"adm_done:{order_id}"))
-    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=kb)
+    try:
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=kb)
+    except Exception:
+        pass
 
     try:
         bot.send_message(
@@ -1077,11 +960,14 @@ def cb_adm_done(call):
 
     buyer_id, item_title, recipient = order
     db_execute("UPDATE orders SET status = 'done' WHERE order_id = ?", (order_id,))
-    bot.edit_message_text(
-        call.message.text + "\n\n🎉 <b>Статус: успешно выдано</b>",
-        call.message.chat.id,
-        call.message.message_id,
-    )
+    try:
+        bot.edit_message_text(
+            call.message.text + "\n\n🎉 <b>Статус: успешно выдано</b>",
+            call.message.chat.id,
+            call.message.message_id,
+        )
+    except Exception:
+        pass
 
     clear_states(buyer_id)
     pending_review.add(buyer_id)
@@ -1113,11 +999,14 @@ def cb_adm_reject(call):
 
     pending_receipt.pop(order[0], None)
     db_execute("UPDATE orders SET status = 'rejected' WHERE order_id = ?", (order_id,))
-    bot.edit_message_text(
-        call.message.text + "\n\n❌ <b>Статус: отклонён (оплата не найдена)</b>",
-        call.message.chat.id,
-        call.message.message_id,
-    )
+    try:
+        bot.edit_message_text(
+            call.message.text + "\n\n❌ <b>Статус: отклонён (оплата не найдена)</b>",
+            call.message.chat.id,
+            call.message.message_id,
+        )
+    except Exception:
+        pass
     rej_kb = types.InlineKeyboardMarkup()
     if SUPPORT_URL:
         rej_kb.add(types.InlineKeyboardButton("💬 Связаться с поддержкой", url=SUPPORT_URL))
@@ -1131,6 +1020,126 @@ def cb_adm_reject(call):
     except Exception:
         pass
     bot.answer_callback_query(call.id, "Заказ отклонён.")
+
+
+# === 4. ОБРАБОТЧИКИ ВВОДА (ПОСЛЕ КОМАНД И КНОПОК МЕНЮ) ===
+@bot.message_handler(func=lambda m: m.from_user.id in pending_custom_stars)
+def handle_custom_stars_amount(message):
+    raw = (message.text or "").replace(" ", "").strip()
+    max_str = f"{MAX_CUSTOM_STARS:,}".replace(",", " ")
+    if not raw.isdigit():
+        bot.send_message(
+            message.chat.id,
+            f"⚠️ Введите только целое число от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> (например, <code>150</code>):",
+        )
+        return
+
+    stars = int(raw)
+    if stars < MIN_CUSTOM_STARS or stars > MAX_CUSTOM_STARS:
+        bot.send_message(
+            message.chat.id,
+            f"⚠️ Можно купить от <b>{MIN_CUSTOM_STARS}</b> до <b>{max_str}</b> звёзд. Введите другое число:",
+        )
+        return
+
+    pending_custom_stars.discard(message.from_user.id)
+    item_id = f"custom_{stars}"
+    item = get_item_info(item_id)
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("👤 Купить себе", callback_data=f"for_self:{item_id}"),
+        types.InlineKeyboardButton("🎁 Купить другу (по @username)", callback_data=f"for_friend:{item_id}"),
+    )
+    bot.send_message(
+        message.chat.id,
+        f"🛒 <b>Товар:</b> {item['title']}\n"
+        f"💰 <b>К оплате:</b> {item['price']} ₽\n\n"
+        "Кому отправить заказ?",
+        reply_markup=kb,
+    )
+
+
+@bot.message_handler(func=lambda m: m.from_user.id in pending_recipient)
+def handle_friend_username(message):
+    parts = (message.text or "").strip().split()
+    if not parts:
+        bot.send_message(message.chat.id, "⚠️ Отправьте текстовый <b>@username</b> получателя:")
+        return
+    item_id = pending_recipient.pop(message.from_user.id)
+    raw = parts[0]
+    if not raw.startswith("@"):
+        raw = "@" + raw
+    create_order_invoice(message.chat.id, message.from_user, item_id, raw)
+
+
+@bot.message_handler(func=lambda m: m.from_user.id in pending_review)
+def handle_new_review(message):
+    review_text = (message.text or "").strip()
+    if not review_text:
+        bot.send_message(message.chat.id, "⚠️ Напишите отзыв текстом:")
+        return
+
+    pending_review.discard(message.from_user.id)
+    last_order = db_execute(
+        "SELECT item_title FROM orders WHERE user_id = ? AND status IN ('paid', 'done') ORDER BY order_id DESC LIMIT 1",
+        (message.from_user.id,),
+        fetchone=True,
+    )
+    if last_order:
+        title = last_order[0]
+        amount_label = title if "Premium" in title else f"Telegram Stars — {title}"
+    else:
+        amount_label = "Telegram Stars — 50 ⭐"
+
+    safe_text = html.escape(review_text)
+    db_execute(
+        "INSERT INTO reviews (amount, text, created_at) VALUES (?, ?, ?)",
+        (amount_label, safe_text, ""),
+    )
+
+    admin_id = get_admin_id()
+    if admin_id:
+        buyer_uname = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
+        try:
+            bot.send_message(
+                admin_id,
+                "💬 <b>Новый отзыв в боте!</b>\n\n"
+                f"👤 От: {buyer_uname}\n"
+                f"📦 Товар: <b>{amount_label}</b>\n"
+                f"📝 Текст: {safe_text}",
+            )
+        except Exception:
+            pass
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("⭐ Посмотреть отзывы", callback_data="show_reviews"))
+    bot.send_message(message.chat.id, "✅ Спасибо! Ваш отзыв опубликован.", reply_markup=kb)
+
+
+@bot.message_handler(
+    content_types=["photo", "document"],
+    func=lambda m: m.from_user.id in pending_receipt,
+)
+def handle_payment_receipt(message):
+    order_id = pending_receipt.pop(message.from_user.id, None)
+    if not order_id:
+        return
+    admin_id = get_admin_id()
+    buyer_uname = f"@{message.from_user.username}" if message.from_user.username else f"id{message.from_user.id}"
+    if admin_id:
+        try:
+            caption = f"📎 <b>Чек по заказу №{order_id}</b> от {buyer_uname}"
+            if message.photo:
+                bot.send_photo(admin_id, message.photo[-1].file_id, caption=caption)
+            elif message.document:
+                bot.send_document(admin_id, message.document.file_id, caption=caption)
+        except Exception:
+            pass
+    bot.send_message(
+        message.chat.id,
+        f"✅ Чек по заказу <b>№{order_id}</b> получен и передан администратору. Ожидайте выдачи!",
+    )
 
 
 if __name__ == "__main__":
